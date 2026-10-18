@@ -21,5 +21,9 @@ htmlcov/
 .env.*
 !.env.example
 
+# Notes saved by a local run of the notes server
+notes.json
+notes.json.tmp
+
 # OS
 .DS_Store

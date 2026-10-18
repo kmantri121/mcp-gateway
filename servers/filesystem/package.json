@@ -1,0 +1,9 @@
+{
+  "name": "mcp-gateway-filesystem-upstream",
+  "private": true,
+  "description": "Official MCP Filesystem server behind Supergateway (stdio to Streamable HTTP), pinned to exact versions.",
+  "dependencies": {
+    "@modelcontextprotocol/server-filesystem": "1.0.0",
+    "supergateway": "4.2.0"
+  }
+}

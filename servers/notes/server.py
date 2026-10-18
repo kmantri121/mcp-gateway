@@ -1,15 +1,20 @@
 """Notes MCP server: a small upstream for the gateway to route tool calls to.
 
-Notes are kept in memory, so they are lost when the process restarts.
+Notes are kept in memory and saved to a JSON file after every change, so they
+survive restarts. The file path comes from NOTES_FILE.
 """
 
+import itertools
+import json
 import os
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -21,19 +26,48 @@ class Note(BaseModel):
     created_at: datetime
 
 
+NOTES_FILE = Path(os.environ.get("NOTES_FILE", "notes.json"))
+
+
+def _load() -> dict[int, Note]:
+    # A missing file means a fresh start. A corrupt file raises and stops the server,
+    # because starting empty would overwrite the real notes on the next save.
+    if not NOTES_FILE.exists():
+        return {}
+    notes = [Note.model_validate(item) for item in json.loads(NOTES_FILE.read_text())]
+    return {note.id: note for note in notes}
+
+
+def _save(notes: dict[int, Note]) -> None:
+    # Write a temp file in the same directory, flush it to disk, then rename it over
+    # the old file. The rename is atomic, so a crash leaves either the old file or
+    # the new one, never a half-written one.
+    tmp = NOTES_FILE.with_name(NOTES_FILE.name + ".tmp")
+    with tmp.open("w") as f:
+        json.dump([note.model_dump(mode="json") for note in notes.values()], f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, NOTES_FILE)
+
+
 server = MCPServer(
     "notes",
-    version="0.1.0",
-    instructions="Store short text notes with add_note and find them with search_notes.",
+    version="0.2.0",
+    instructions="Store short text notes with add_note, find them with search_notes, remove them with delete_note.",
 )
 
-# Tools are async, so they all run on the one event loop thread. Neither tool
-# awaits while touching this list, so no lock is needed. Sync tools would run
-#  in a thread pool, and two add_note calls could then hand out the same id.
-_notes: list[Note] = []
+# Tools are async, so they all run on the one event loop thread, and none of them
+# awaits while saving or changing _notes. That makes each save-and-change step
+# atomic without a lock. Sync tools would run in a thread pool, where two calls
+# could interleave and hand out the same id or overwrite each other's save.
+# Each write saves the new state first and changes memory only if the save worked,
+# so memory and the file never disagree.
+_notes: dict[int, Note] = _load()
+# Ids only ever go up, so an id is never reused after a delete or a restart.
+_next_id = itertools.count(max(_notes, default=0) + 1)
 
 
-@server.tool()
+@server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False))
 async def add_note(
     text: Annotated[str, Field(description="The note text.", min_length=1, max_length=2000)],
 ) -> Note:
@@ -41,12 +75,13 @@ async def add_note(
     text = text.strip()
     if not text:
         raise ToolError("Note text must not be blank.")
-    note = Note(id=len(_notes) + 1, text=text, created_at=datetime.now(UTC))
-    _notes.append(note)
+    note = Note(id=next(_next_id), text=text, created_at=datetime.now(UTC))
+    _save({**_notes, note.id: note})
+    _notes[note.id] = note
     return note
 
 
-@server.tool()
+@server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def search_notes(
     query: Annotated[str, Field(description="Text to look for, case-insensitive.", min_length=1, max_length=200)],
     limit: Annotated[int, Field(description="Maximum number of notes to return.", ge=1, le=50)] = 10,
@@ -55,8 +90,21 @@ async def search_notes(
     needle = query.strip().casefold()
     if not needle:
         raise ToolError("Query must not be blank.")
-    matches = [note for note in reversed(_notes) if needle in note.text.casefold()]
+    matches = [note for note in reversed(_notes.values()) if needle in note.text.casefold()]
     return matches[:limit]
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False))
+async def delete_note(
+    note_id: Annotated[int, Field(description="The id of the note to delete.", ge=1)],
+) -> Note:
+    """Delete a note by id and return the note that was deleted."""
+    note = _notes.get(note_id)
+    if note is None:
+        raise ToolError(f"Note {note_id} not found.")
+    _save({k: v for k, v in _notes.items() if k != note_id})
+    del _notes[note_id]
+    return note
 
 
 @server.custom_route("/health", methods=["GET"])

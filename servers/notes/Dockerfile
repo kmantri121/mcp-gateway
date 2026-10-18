@@ -15,11 +15,12 @@ RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev
 
 # Stage 2: runtime image with only the venv and the server code, no uv.
 FROM python:3.12-slim
-RUN useradd --create-home --uid 10001 app
+RUN useradd --create-home --uid 10001 app \
+    && mkdir /data && chown app:app /data
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 COPY servers/notes/server.py ./
-ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 HOST=0.0.0.0
+ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 HOST=0.0.0.0 NOTES_FILE=/data/notes.json
 USER app
 EXPOSE 8000
 # The slim image has no curl, so probe /health with Python's standard library.

@@ -6,4 +6,42 @@ services:
     # Published on the Mac's loopback only, so nothing else on the network can reach it.
     ports:
       - "127.0.0.1:8001:8000"
+    # Notes are saved here so they survive restarts. Only this container mounts it.
+    volumes:
+      - notes-data:/data
+    # Lockdown: the image is read-only (only /data and /tmp are writable),
+    # no Linux capabilities, and no way to gain privileges later.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     mem_limit: 256m
+
+  filesystem:
+    build:
+      context: .
+      dockerfile: servers/filesystem/Dockerfile
+    # Published for testing with MCP Inspector until the gateway exists, then removed.
+    ports:
+      - "127.0.0.1:8002:8000"
+    # The server's only allowed directory. It never sees the Mac's files or the notes volume.
+    volumes:
+      - exports:/projects/exports
+    # Logs are off because "info" records full file contents. To debug:
+    #   FS_LOG_LEVEL=info docker compose up -d filesystem
+    command: ["--logLevel", "${FS_LOG_LEVEL:-none}"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+
+volumes:
+  notes-data:
+  exports:
