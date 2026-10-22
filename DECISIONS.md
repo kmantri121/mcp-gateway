@@ -2,7 +2,7 @@
 
 Every design decision in this project, why it was made, what it cost, and how to explain it in an interview. Read it top to bottom before an interview; each section stands on its own if you only have five minutes.
 
-Last updated: 19 Oct 2026 (end of the upstream-servers milestone, week 1).
+Last updated: 22 Oct 2026 (gateway built and tested, week 1).
 
 ## Contents
 
@@ -15,7 +15,8 @@ Last updated: 19 Oct 2026 (end of the upstream-servers milestone, week 1).
 7. [Stories worth telling](#7-stories-worth-telling)
 8. [Likely interview questions](#8-likely-interview-questions)
 9. [Terms to know](#9-terms-to-know)
-10. [Still to decide](#10-still-to-decide)
+10. [Gateway: connecting to upstreams](#10-gateway-connecting-to-upstreams)
+11. [Still to decide](#11-still-to-decide)
 
 ---
 
@@ -44,20 +45,24 @@ Last updated: 19 Oct 2026 (end of the upstream-servers milestone, week 1).
 ```
 Your Mac
   │
-  ├─ 127.0.0.1:8001 ──▶ container "notes"          (Python, MCP SDK 2.3.0)
-  │                      uvicorn → Host/Origin check → MCPServer
-  │                      tools: search_notes, add_note, delete_note
-  │                      saves to volume notes-data (/data/notes.json)
-  │
-  └─ 127.0.0.1:8002 ──▶ container "filesystem"     (Node 24)
-                         Supergateway (HTTP → stdio, stateful)
-                         → official Filesystem server 1.0.0, 14 tools
-                         allowed directory: volume exports (/projects/exports)
+  └─ 127.0.0.1:8000 ──▶ container "gateway"        (Python, MCP SDK 2.3.0, low-level Server)
+                         17 tools: notes__* (3) + fs__* (14), routed by prefix
+                         │
+                         ├─ http://notes:8000 ──▶ container "notes"
+                         │    uvicorn → Host check → MCPServer
+                         │    search_notes, add_note, delete_note
+                         │    saves to volume notes-data
+                         │
+                         └─ http://filesystem:8000 ──▶ container "filesystem"   (Node 24)
+                              Supergateway (HTTP → stdio, stateful)
+                              → official Filesystem server 1.0.0, 14 tools
+                              allowed directory: volume exports
 ```
 
-- Both containers: non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, 256 MB memory cap.
-- Measured at rest: notes about 57 MB of RAM, filesystem about 54 MB. Images: notes 259 MB, filesystem 429 MB.
-- The gateway does not exist yet. The two published ports are for testing with MCP Inspector and will be closed once the gateway is the only way in.
+- Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
+- All three containers: non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, 256 MB memory cap.
+- Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
+- Not built yet: API keys, permissions, rate limits, audit (week 2).
 
 ---
 
@@ -236,6 +241,9 @@ Short, true stories that show how you work. Each one is a problem found by readi
 5. **Logs leak.** Testing in Inspector showed Supergateway writing full file contents into logs. Logs are now off by default, with an explicit debug switch.
 6. **Know what you're actually testing.** Inspector was quietly launching its own Filesystem server on the Mac over stdio. The `/private/tmp` in its answer gave it away, since that path only exists on macOS. Checking the container logs confirmed the requests never reached the container.
 7. **Hidden error messages.** A `ValueError` from a tool reached the caller as a generic message. The SDK withholds unexpected exception text on purpose; `ToolError` is the right type for expected failures.
+8. **Two failures, one error code.** A timeout and "session not found" both arrive as -32001. Retrying on the code alone would have retried calls that may have run. The gateway runs its own timer, so a -32001 can only come from the server.
+9. **A dying connection spreads.** When an upstream vanished mid-call, the SDK tore down the whole connection and the teardown cancelled the calling code. Each upstream connection now lives in its own background task, so a failure stays there.
+10. **The dot that would have broken every agent.** The plan said `notes.search`. Claude and OpenAI only allow `a-z A-Z 0-9 _ -` in tool names, so the gateway uses `notes__search_notes`.
 
 ---
 
@@ -291,13 +299,92 @@ Isolation and independence. Each upstream has its own data, memory cap, and fail
 
 ---
 
-## 10. Still to decide
+## 10. Gateway: connecting to upstreams
+
+Approved and built 22 Oct 2026. Covers the connections, the tool names, and how the gateway is set up. The gateway is the receptionist between agents and the two servers; this is how it stays in touch with them.
+
+### What research found
+- **The two upstreams speak different MCP versions.** Notes negotiates 2026-07-28 (independent requests, no session). Filesystem negotiates 2025-11-25 (a session with an id and a handshake). The SDK's `Client` connected to both without extra code.
+- **The Filesystem session expires after 30 idle minutes** (Supergateway's session timeout), so reconnecting must just work.
+- **Each server reports its own name.** The Filesystem server calls itself `secure-filesystem-server`.
+
+### Our own small connection manager, not the SDK's `ClientSessionGroup`
+- **What the SDK helper gets wrong for a gateway** (from reading its code):
+  1. It never reconnects, so after the 30-minute timeout every `fs.*` call would fail until a restart.
+  2. It lists tools once and never refreshes them.
+  3. It builds prefixes from the name each server reports, so a server picks its own prefix, and a malicious one could imitate another.
+  4. If one server is down at startup, the gateway fails to start.
+- **Ours:** about 100 to 150 lines on top of `Client`, one entry per upstream, keyed by a name from the gateway's config (`notes`, `fs`). It reconnects, refetches tools after reconnecting, and starts even if an upstream is down.
+- **Cost:** more code to write and test.
+- **Say it:** *"I read the SDK's group helper and outgrew it for four concrete reasons."*
+
+### One long-lived connection per upstream
+- Opened at startup and shared by every agent call.
+- **Why:** reconnecting per call adds a handshake every time, and with Supergateway's stateful mode each new session starts a new Filesystem process.
+- **To verify when built:** many agents' calls share one connection; MCP gives each request its own id, so they shouldn't block each other, but this gets a concurrency test.
+
+### When an upstream is down
+- The gateway still starts and keeps serving the other upstream, retrying the broken one in the background with growing gaps.
+- Its tools are left out of the tool list until it's back. This answers the plan's design question: listing tools that can't work only leads agents into failed calls.
+- A call to one of its tools fails at once with "upstream unavailable" instead of waiting for a timeout.
+- When it returns, the gateway reconnects, refetches its tools, and they reappear.
+
+### Retry only when we know the call never ran
+- **Safe to retry once, after reconnecting:**
+  - the connection was refused, so the request was never sent
+  - the server answered "unknown session", rejecting it without running it
+- **No automatic retry:** a timeout or a connection cut after the request was sent. The server may already have done it, and retrying `add_note` could create a duplicate. The agent is told the outcome is unknown.
+- Hint labels aren't used for this, because hints are untrusted.
+- **To verify when built:** that the Filesystem server really answers an expired session with a clear "unknown session" error. Let a session expire on purpose and check.
+- **Say it:** *"Retry only when the server told you it didn't do it; any other failure means maybe it happened."*
+
+### Later: idempotency keys (week 2)
+- The real fix for "maybe it happened" is an order number per call, the way Stripe's API handles retries. The gateway sends a unique key; the notes server saves "this key is done" in the same atomic write as the change, and answers a repeat with the first result.
+- It only works on servers that cooperate. Notes can; the third-party Filesystem server can't, so its calls are never retried blindly.
+- **Why not now:** week 1 is about passing calls through. Week 2 covers reliability (timeouts, audit), where this fits. Added to PLAN.md.
+- **Not a real transaction:** MCP servers can't commit or roll back together with the gateway. The key gives the part that matters: do it at most once, even if asked twice.
+
+### Tool names in the merged list
+- **Prefix chosen by the gateway's config, joined with a double underscore:** `notes__search_notes`, `fs__write_file`. The gateway splits at the first `__` to route a call.
+- **Why not a dot** (`notes.search_notes`, as the plan first said): agents often hand the tool list straight to a model API, and dots are not allowed there. Claude requires `^[a-zA-Z0-9_-]{1,128}$` (Anthropic's tool docs); OpenAI requires `^[a-zA-Z0-9_-]{1,64}$`. A dot would make the whole list unusable.
+- **Why double:** tool names already contain single underscores (`search_notes`). Claude Code uses the same convention (`mcp__server__tool`).
+- **Everything else passes through unchanged:** description, input schema, and hint labels, so the agent sees exactly what the server wrote.
+- **A tool whose prefixed name breaks the rules is skipped with a warning,** using the stricter 64-character limit, so one bad tool can't break the list. The longest today, `fs__list_directory_with_sizes`, is 29.
+- **Tools only for now:** neither upstream relies on resources or prompts, and the plan is about controlling tool calls.
+
+### How the gateway is set up
+- **Built on the SDK's low-level `Server`, not `MCPServer`.** `MCPServer` turns Python functions into tools; the gateway has no tools of its own, only ones learned from upstreams at runtime, so it hands the SDK a list and a call handler instead.
+- **Upstreams listed in `gateway/upstreams.toml`.** Adding a server is a config change, not code. TOML because Python reads it without a new dependency. A stand-in until the plan's PostgreSQL table.
+- **Its own container,** locked down like the others, on `127.0.0.1:8000`.
+- **The upstreams' ports are closed.** The gateway is the only way in, which matters most for Supergateway, which has no Host check.
+- **The notes server allows Host `notes:*`** through an `ALLOWED_HOSTS` setting, because inside Docker the gateway calls it by that name.
+- **30-second limit per forwarded call,** using the gateway's own timer.
+- **Roots are never offered to upstreams:** the SDK client only advertises Roots when given a Roots handler, and the gateway gives none.
+- **No authentication yet.** Acceptable only because the gateway is reachable from this Mac alone; API keys are week 2.
+- **Startup happens once, not per agent.** The SDK's HTTP manager enters the server's startup hook once (`streamable_http_manager.py`), so that's where the upstream connections open.
+
+### What the experiments showed before building
+| Experiment | Result | Consequence |
+|---|---|---|
+| 20 concurrent calls on one connection | All worked, 0.11 s | One shared connection per upstream is fine |
+| Filesystem restarted | Every call: -32001 "Session not found"; the connection never recovers by itself | Reconnect, then retry once |
+| Notes restarted | Kept working on the same connection | The 2026-07-28 protocol has no session to lose |
+| Notes stopped mid-use | The call was cancelled, the connection died for good, and the error escaped the caller's code | Each connection in its own background task |
+| Error codes | `REQUEST_TIMEOUT` is also -32001 | The gateway's own timer, plus "session" in the message, before retrying |
+
+### Test results (in Docker)
+- 17 tools listed with correct prefixes; hint labels unchanged; unknown or unprefixed names refused.
+- Filesystem restarted: the next call reconnected and succeeded (0.30 s), with no error to the agent.
+- Notes stopped: the in-flight call got "may or may not have run"; notes tools vanished from the list; later calls failed at once; fs unaffected; notes back 1 s after it started.
+- Filesystem frozen (`docker pause`): gave up after 30.03 s with "may or may not have run", then worked again.
+- 50 concurrent calls: 0 failures, 0.15 s.
+- Gateway started with fs down: served notes alone, retried at 1, 2, 4 s, and listed all 17 tools 5 s after fs returned.
+- Upstream ports 8001 and 8002 refuse connections; everything works through 8000.
+
+---
+
+## 11. Still to decide
 
 Coming up in week 1. Each will be added here once decided.
 
-- How the gateway connects to upstreams: one long-lived session each, and what to do when one is down.
-- Tool name prefixes (`notes.*`, `fs.*`) and how the merged tool list is built.
-- Allowing the gateway's `Host` on the notes server (`notes:*`).
-- Never forwarding an agent's Roots to an upstream.
 - The PostgreSQL schema and migration tool.
-- Closing the upstream ports once the gateway is the only way in.

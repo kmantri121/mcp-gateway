@@ -4,13 +4,13 @@ A gateway that sits between AI agents and the MCP servers they use, so every too
 
 ## Status
 
-Week 1 is in progress. Both upstream MCP servers run in Docker. The gateway itself is not built yet.
+Week 1 is in progress. The gateway routes agents' calls to both upstream MCP servers. Authentication, permissions, rate limits, and auditing come in week 2.
 
 | Component | State |
 | --- | --- |
-| Notes MCP server (`servers/notes`) | Running in Docker, notes saved to a volume |
-| Filesystem MCP server (`servers/filesystem`) | Running in Docker behind Supergateway, limited to an `exports` volume |
-| Gateway | Not started |
+| Gateway (`gateway/`) | Running in Docker: one merged tool list, routing by prefix, reconnects to upstreams |
+| Notes MCP server (`servers/notes`) | Running in Docker, notes saved to a volume, reachable only through the gateway |
+| Filesystem MCP server (`servers/filesystem`) | Running in Docker behind Supergateway, limited to an `exports` volume, reachable only through the gateway |
 | PostgreSQL schema | Not started |
 
 ## Requirements
@@ -24,12 +24,9 @@ Week 1 is in progress. Both upstream MCP servers run in Docker. The gateway itse
 docker compose up -d --build
 ```
 
-| Server | URL (Streamable HTTP) |
-| --- | --- |
-| Notes | `http://localhost:8001/mcp` |
-| Filesystem | `http://localhost:8002/mcp` |
+Agents connect to the gateway at `http://localhost:8000/mcp` (Streamable HTTP), bound to the Mac's loopback only. It's the only way in: the upstream servers have no published ports.
 
-Both ports are bound to the Mac's loopback only, and will be closed once the gateway is the only way in.
+`GET http://localhost:8000/health` shows whether each upstream is connected, for example `{"status": "ok", "upstreams": {"notes": "up", "fs": "up"}}`.
 
 - `docker compose down` stops everything and keeps saved notes and exported files.
 - `docker compose down -v` also deletes them (the `notes-data` and `exports` volumes).
@@ -40,13 +37,25 @@ Both ports are bound to the Mac's loopback only, and will be closed once the gat
 npx @modelcontextprotocol/inspector
 ```
 
-Open the link it prints, set **Transport Type** to **Streamable HTTP**, enter one of the URLs above, then **Connect** and open **Tools**.
+Open the link it prints, set **Transport Type** to **Streamable HTTP** (not STDIO, which starts a separate local server), set the URL to `http://localhost:8000/mcp`, then **Connect** and open **Tools**.
 
 Without the browser:
 
 ```bash
-npx @modelcontextprotocol/inspector --cli http://localhost:8001/mcp --transport http --method tools/list
+npx @modelcontextprotocol/inspector --cli http://localhost:8000/mcp --transport http --method tools/list
 ```
+
+## Gateway
+
+- **One tool list.** Every upstream tool appears with its upstream's name as a prefix: `notes__search_notes`, `fs__write_file`. A double underscore, because model APIs allow only `a-z A-Z 0-9 _ -` in tool names. Descriptions, schemas, and hint labels pass through unchanged.
+- **Routing.** A call goes to the upstream named by its prefix, and only for tools that upstream listed. Anything else is refused as an unknown tool.
+- **Upstreams** are listed in `gateway/upstreams.toml`. The table name becomes the prefix.
+- **One long-lived connection per upstream,** shared by every agent call, each in its own background task so one failing connection can't affect the rest.
+- **When an upstream is down** the gateway still starts, hides that upstream's tools, fails its calls at once with a clear message, and reconnects in the background (1 s, 2 s, 4 s ... up to 30 s apart).
+- **Retries.** A call is retried once, after reconnecting, only when the upstream said it never ran it (an expired session). After a timeout or a dropped connection it's reported as "may or may not have run", and not retried.
+- **Timeouts.** Each forwarded call gets 30 seconds.
+- **Roots** are never offered to upstreams, so no agent can change which folders the Filesystem server may use.
+- **No authentication yet** (week 2); the gateway is reachable only from this Mac.
 
 ## Notes MCP server
 
@@ -62,7 +71,7 @@ A small upstream written for this project.
 - Notes are saved to `/data/notes.json` on the `notes-data` volume after every change. The file is written to a temp file and renamed into place, so a crash never leaves it half-written. A corrupt file stops the server at startup instead of being overwritten.
 - Ids only go up, so an id is never reused after a delete or a restart.
 - Invalid input returns a tool error (`isError: true`) with the reason, rather than crashing the server.
-- Requests whose `Host` or `Origin` header is not local are rejected with HTTP 421 (DNS-rebinding protection).
+- Requests whose `Host` isn't on its allow-list are rejected with HTTP 421 (DNS-rebinding protection). `ALLOWED_HOSTS` in `compose.yaml` adds `notes:*`, the name the gateway uses inside Docker.
 - `GET /health` returns `{"status": "ok"}` and backs the container's healthcheck.
 
 ## Filesystem MCP server
@@ -78,12 +87,17 @@ The official [`@modelcontextprotocol/server-filesystem`](https://www.npmjs.com/p
 
 ## Container hardening
 
-Both upstream containers run as a non-root user, with a read-only filesystem (only their data volume and an in-memory `/tmp` are writable), no Linux capabilities, `no-new-privileges`, and a 256 MB memory cap.
+All three containers run as a non-root user, with a read-only filesystem (only their data volume and an in-memory `/tmp` are writable), no Linux capabilities, `no-new-privileges`, and a 256 MB memory cap.
 
 ## Layout
 
 ```
 compose.yaml                         Services for local development
+gateway/server.py                    The gateway's MCP endpoint: merged tool list, routing, /health
+gateway/upstreams.py                 Connections to upstreams: reconnects, retries, timeouts
+gateway/config.py                    Reads gateway/upstreams.toml
+gateway/upstreams.toml               The upstream servers and their prefixes
+gateway/Dockerfile                   Two-stage image, like the notes server's
 servers/notes/server.py              Notes MCP server
 servers/notes/Dockerfile             Two-stage image: uv installs the locked deps, slim runtime runs them
 servers/filesystem/package.json      Pinned Filesystem server and Supergateway

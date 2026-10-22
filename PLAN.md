@@ -31,9 +31,12 @@ A gateway that sits between AI agents and the MCP servers they use, so every too
   - [x] Notes server: `delete_note`, ids never reused, tool hint labels, notes saved to a volume (18 Oct)
   - [x] Open-source reference server: official Filesystem server behind Supergateway, limited to an `exports` volume (18 Oct)
   - [x] Both containers locked down: non-root, read-only filesystem, no Linux capabilities, 256 MB cap (18 Oct)
-- [ ] The gateway: agents connect over Streamable HTTP; the gateway connects to both upstreams, merges their tool lists with a prefix per server (`notes.search`), and routes each tool call to the right upstream
+- [x] The gateway: agents connect over Streamable HTTP; the gateway connects to both upstreams, merges their tool lists with a prefix per server (`notes.search`), and routes each tool call to the right upstream
+  - [x] Built and tested in Docker; prefixes use `__` (`notes__search_notes`) because model APIs don't allow dots in tool names; reconnects, retries only when a call never ran, 30 s timeout (22 Oct)
 - [ ] PostgreSQL schema for agents, API keys (hashes only), upstream servers, policies, and the audit log, managed with versioned SQL migration files
-- [ ] Docker Compose starts everything with one command; tested with MCP Inspector
+- [x] Docker Compose starts everything with one command; tested with MCP Inspector
+  - [x] `docker compose up -d --build` starts all three; upstream ports closed, so the gateway is the only way in (22 Oct)
+  - [x] Checked through the gateway with MCP Inspector (22 Oct)
 
 Design questions: Why prefix tool names by server? What should listing tools return if one upstream is down? Why store only hashes of API keys?
 
@@ -44,6 +47,7 @@ Design questions: Why prefix tool names by server? What should listing tools ret
 - [ ] Token-bucket rate limiting per agent and per tool in Redis, made atomic with a Lua script so simultaneous calls cannot slip past the limit
 - [ ] An audit row for every call (agent, tool, decision, status, latency), with secrets in arguments redacted and each row storing a hash of the previous row so tampering is detectable
 - [ ] Timeouts on every upstream call, so one slow server cannot hang an agent
+- [ ] Idempotency keys for the notes server: the gateway gives each call a unique key, and the notes server saves "key done" in the same atomic write as the change, so a retry after an unknown outcome returns the first result instead of acting twice (the Filesystem server can't do this, so its calls are never retried blindly)
 
 Design questions: What goes wrong if the rate limiter is not atomic? How do cached permissions stay fresh? What does the hash chain catch, and what can it not protect against?
 

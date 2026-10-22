@@ -3,12 +3,13 @@ services:
     build:
       context: .
       dockerfile: servers/notes/Dockerfile
-    # Published on the Mac's loopback only, so nothing else on the network can reach it.
-    ports:
-      - "127.0.0.1:8001:8000"
+    # No published port: only the gateway can reach it, over Compose's internal network.
     # Notes are saved here so they survive restarts. Only this container mounts it.
     volumes:
       - notes-data:/data
+    # The gateway calls http://notes:8000, so that Host must be allowed (or it gets 421).
+    environment:
+      ALLOWED_HOSTS: "notes:*,localhost:*,127.0.0.1:*"
     # Lockdown: the image is read-only (only /data and /tmp are writable),
     # no Linux capabilities, and no way to gain privileges later.
     read_only: true
@@ -24,15 +25,35 @@ services:
     build:
       context: .
       dockerfile: servers/filesystem/Dockerfile
-    # Published for testing with MCP Inspector until the gateway exists, then removed.
-    ports:
-      - "127.0.0.1:8002:8000"
+    # No published port: only the gateway can reach it. Supergateway has no Host check of
+    # its own, so it must never be exposed directly.
     # The server's only allowed directory. It never sees the Mac's files or the notes volume.
     volumes:
       - exports:/projects/exports
     # Logs are off because "info" records full file contents. To debug:
     #   FS_LOG_LEVEL=info docker compose up -d filesystem
     command: ["--logLevel", "${FS_LOG_LEVEL:-none}"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    # The one way in for agents, on the Mac's loopback only.
+    ports:
+      - "127.0.0.1:8000:8000"
+    # Start order only. The gateway doesn't wait for upstreams to be healthy: it starts
+    # anyway and connects to each one as soon as it's up.
+    depends_on:
+      - notes
+      - filesystem
     read_only: true
     tmpfs:
       - /tmp

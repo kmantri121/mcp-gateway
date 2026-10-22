@@ -119,9 +119,10 @@ if __name__ == "__main__":
         host=os.environ.get("HOST", "127.0.0.1"),
         port=8000,
         # Binding to 0.0.0.0 turns off the SDK's automatic DNS-rebinding protection,
-        # so turn it back on explicitly: reject requests whose Host or Origin isn't local.
+        # so turn it back on explicitly: reject requests whose Host or Origin isn't expected.
+        # ALLOWED_HOSTS adds names like "notes:*", which the gateway uses inside Docker.
         transport_security=TransportSecuritySettings(
-            allowed_hosts=["localhost:*", "127.0.0.1:*"],
+            allowed_hosts=os.environ.get("ALLOWED_HOSTS", "localhost:*,127.0.0.1:*").split(","),
             allowed_origins=["http://localhost:*", "http://127.0.0.1:*"],
         ),
     )

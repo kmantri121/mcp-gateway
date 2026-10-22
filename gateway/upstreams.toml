@@ -1,0 +1,10 @@
+# The upstream MCP servers the gateway forwards to.
+# Each table name becomes the tool prefix agents see: notes__search_notes, fs__write_file.
+# Names: lowercase letters and digits, single underscores only (never "__", which separates
+# the prefix from the tool name).
+
+[upstreams.notes]
+url = "http://notes:8000/mcp"
+
+[upstreams.fs]
+url = "http://filesystem:8000/mcp"
