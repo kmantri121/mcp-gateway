@@ -23,9 +23,9 @@ A gateway that sits between AI agents and the MCP servers they use, so every too
 
 ## Week 1: gateway core
 
-- [ ] Setup: public repo with MIT license, `.env` in `.gitignore`, secret scanning with push protection, MCP SDK pinned to one version
+- [x] Setup: public repo with MIT license, `.env` in `.gitignore`, secret scanning with push protection, MCP SDK pinned to one version
   - [x] MIT license, `.env` in `.gitignore`, `mcp==2.3.0` pinned (5 Oct)
-  - [ ] Repo public, secret scanning with push protection turned on
+  - [x] Repo public, secret scanning with push protection turned on (22 Oct)
 - [x] Two upstream MCP servers in Docker: a small notes server (add and search tools) written for this project, and one open-source reference server
   - [x] Notes server (`add_note`, `search_notes`) in Docker, tested with MCP Inspector (5 Oct)
   - [x] Notes server: `delete_note`, ids never reused, tool hint labels, notes saved to a volume (18 Oct)
@@ -33,7 +33,8 @@ A gateway that sits between AI agents and the MCP servers they use, so every too
   - [x] Both containers locked down: non-root, read-only filesystem, no Linux capabilities, 256 MB cap (18 Oct)
 - [x] The gateway: agents connect over Streamable HTTP; the gateway connects to both upstreams, merges their tool lists with a prefix per server (`notes.search`), and routes each tool call to the right upstream
   - [x] Built and tested in Docker; prefixes use `__` (`notes__search_notes`) because model APIs don't allow dots in tool names; reconnects, retries only when a call never ran, 30 s timeout (22 Oct)
-- [ ] PostgreSQL schema for agents, API keys (hashes only), upstream servers, policies, and the audit log, managed with versioned SQL migration files
+- [x] PostgreSQL schema for agents, API keys (hashes only), upstream servers, policies, and the audit log, managed with versioned SQL migration files
+  - [x] PostgreSQL 18, six tables (plus an `events` table for every change), dbmate migrations, two logins: the gateway's can only add to the logs (23 Oct)
 - [x] Docker Compose starts everything with one command; tested with MCP Inspector
   - [x] `docker compose up -d --build` starts all three; upstream ports closed, so the gateway is the only way in (22 Oct)
   - [x] Checked through the gateway with MCP Inspector (22 Oct)

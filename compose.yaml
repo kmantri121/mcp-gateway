@@ -63,6 +63,61 @@ services:
       - no-new-privileges:true
     mem_limit: 256m
 
+  postgres:
+    image: postgres:18-alpine
+    # Starts as the image's own postgres user (uid 70) instead of root, so it needs no
+    # Linux capabilities. A new volume copies that user's ownership.
+    user: "70:70"
+    environment:
+      POSTGRES_DB: gateway
+      # The "builder" login that owns the tables. Compose refuses to start if .env lacks it.
+      POSTGRES_USER: migrator
+      POSTGRES_PASSWORD: ${MIGRATOR_DB_PASSWORD:?set MIGRATOR_DB_PASSWORD in .env}
+      # Used once by db/init to create the gateway's "clerk" login.
+      GATEWAY_DB_PASSWORD: ${GATEWAY_DB_PASSWORD:?set GATEWAY_DB_PASSWORD in .env}
+    # Small on purpose: this data is tiny and the Mac has 8 GB for everything.
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=20"]
+    # No published port: only services on Compose's network can reach it.
+    # To look inside: docker compose exec postgres psql -U migrator -d gateway
+    volumes:
+      # PostgreSQL 18 keeps data under /var/lib/postgresql (older versions: .../data).
+      - pgdata:/var/lib/postgresql
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "migrator", "-d", "gateway"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    read_only: true
+    tmpfs:
+      - /tmp:uid=70,gid=70
+      - /var/run/postgresql:uid=70,gid=70
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 384m
+
+  # Runs any migrations in db/migrations that haven't run yet, writes db/schema.sql, then exits.
+  migrate:
+    image: amacneil/dbmate:2.37
+    command: ["--wait", "up"]
+    environment:
+      # Internal Compose network only, so no TLS between containers.
+      DATABASE_URL: postgres://migrator:${MIGRATOR_DB_PASSWORD:?set MIGRATOR_DB_PASSWORD in .env}@postgres:5432/gateway?sslmode=disable
+    volumes:
+      - ./db:/db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+
 volumes:
   notes-data:
   exports:
+  pgdata:

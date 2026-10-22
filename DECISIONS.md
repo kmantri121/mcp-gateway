@@ -2,7 +2,7 @@
 
 Every design decision in this project, why it was made, what it cost, and how to explain it in an interview. Read it top to bottom before an interview; each section stands on its own if you only have five minutes.
 
-Last updated: 22 Oct 2026 (gateway built and tested, week 1).
+Last updated: 23 Oct 2026 (database built; week 1 complete).
 
 ## Contents
 
@@ -16,7 +16,8 @@ Last updated: 22 Oct 2026 (gateway built and tested, week 1).
 8. [Likely interview questions](#8-likely-interview-questions)
 9. [Terms to know](#9-terms-to-know)
 10. [Gateway: connecting to upstreams](#10-gateway-connecting-to-upstreams)
-11. [Still to decide](#11-still-to-decide)
+11. [Database](#11-database)
+12. [Still to decide](#12-still-to-decide)
 
 ---
 
@@ -57,12 +58,17 @@ Your Mac
                               Supergateway (HTTP → stdio, stateful)
                               → official Filesystem server 1.0.0, 14 tools
                               allowed directory: volume exports
+
+  container "postgres"   PostgreSQL 18, no published port, volume pgdata
+                         6 tables; the gateway connects to it in week 2
+  container "migrate"    dbmate: runs pending migrations, then exits
 ```
 
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
 - All three containers: non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, 256 MB memory cap.
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
-- Not built yet: API keys, permissions, rate limits, audit (week 2).
+- PostgreSQL uses about 23 MB of its 384 MB cap.
+- Not built yet: API keys, permissions, rate limits, audit writing (week 2).
 
 ---
 
@@ -244,6 +250,8 @@ Short, true stories that show how you work. Each one is a problem found by readi
 8. **Two failures, one error code.** A timeout and "session not found" both arrive as -32001. Retrying on the code alone would have retried calls that may have run. The gateway runs its own timer, so a -32001 can only come from the server.
 9. **A dying connection spreads.** When an upstream vanished mid-call, the SDK tore down the whole connection and the teardown cancelled the calling code. Each upstream connection now lives in its own background task, so a failure stays there.
 10. **The dot that would have broken every agent.** The plan said `notes.search`. Claude and OpenAI only allow `a-z A-Z 0-9 _ -` in tool names, so the gateway uses `notes__search_notes`.
+11. **A data folder that moved.** PostgreSQL 18 keeps its data in `/var/lib/postgresql`, not `.../data` as in older versions and most tutorials. I inspected the image before writing the volume line, because the old path silently loses data on restart.
+12. **Store what was done, not the data.** Logging a `write_file` call's arguments would have copied every file into the audit log. Large values are stored as size plus hash instead, which proves what was written without keeping it.
 
 ---
 
@@ -295,6 +303,9 @@ Isolation and independence. Each upstream has its own data, memory cap, and fail
 | **Named volume** | Storage managed by Docker that outlives containers |
 | **Linux capabilities** | Fine-grained root powers (binding low ports, changing file owners). Containers get some by default; we drop all |
 | **Lockfile** | Exact versions of every dependency (`uv.lock`, `package-lock.json`) for reproducible installs |
+| **Migration** | A numbered SQL file that changes the database; a tool runs the missing ones in order |
+| **Append-only** | Rows can be added but never changed or deleted |
+| **Hash (SHA-256)** | A fixed-size fingerprint of some data; you can't get the data back from it |
 | **Supply-chain attack** | Malicious code arriving through a dependency, often via install scripts |
 
 ---
@@ -383,8 +394,61 @@ Approved and built 22 Oct 2026. Covers the connections, the tool names, and how 
 
 ---
 
-## 11. Still to decide
+## 11. Database
 
-Coming up in week 1. Each will be added here once decided.
+Decided one question at a time and built 23 Oct 2026. The gateway starts using it in week 2.
 
-- The PostgreSQL schema and migration tool.
+### Running PostgreSQL
+| Choice | Why | Say it in an interview |
+|---|---|---|
+| **PostgreSQL 18** | The newest finished version; 19 was only a release candidate | "I picked the latest stable release, not the preview." |
+| **Its own volume** (`pgdata`) | Survives restarts and `down`; only `down -v` wipes it | "The database's data is separate from the container, so restarting or rebuilding never loses it." |
+| **No published port** | The most valuable data gets no open door; look inside with `docker compose exec postgres psql` | "The database isn't exposed at all; only the services that need it can reach it." |
+| **Passwords in `.env`** | Never committed; `.env.example` shows what to fill in; Compose refuses to start without them | "Secrets live in an uncommitted env file; the repo only has an example with placeholders." |
+| **Two logins** | `migrator` builds tables; `gateway` reads settings and can only *add* log rows | "The app's database user can add audit records but not change them, so the audit trail can't be erased even if the app is hacked." |
+| **384 MB cap, small settings** | Tiny data, 8 GB Mac shared with everything | "I sized the database for the workload and capped it." |
+
+- **Detail worth knowing:** PostgreSQL 18 moved its data folder to `/var/lib/postgresql`. Mounting the volume at the old `.../data` path is a known way to lose data on 18. I checked the image instead of copying an old example.
+- Runs as its own `postgres` user from the start, so it needs no root step and no Linux capabilities, and its filesystem is read-only like the others.
+
+### Migrations with dbmate
+- **What a migration is:** a numbered SQL file that changes the database. A tool runs the ones that haven't run yet, in order, and records them, so every environment ends up identical.
+- **Why dbmate:** plain SQL files with an `up` and a `down` part, a 34 MB image, actively maintained. Alembic writes migrations in Python and needs SQLAlchemy, which is more than this project needs.
+- A one-off `migrate` service runs them and exits; it also writes `db/schema.sql`, the whole current schema in one readable file.
+- **Say it:** *"Database changes are numbered SQL files in git, and a tool applies the missing ones in order, so every environment ends up identical."*
+
+### The tables
+| Table | What it holds | Key choice |
+|---|---|---|
+| `agents` | AI agents allowed to use the gateway | Disabled by stamping a date, never deleted; has an owner |
+| `api_keys` | The agents' keys | Only a SHA-256 hash; first characters kept to tell keys apart; several per agent for rotation |
+| `upstreams` | The MCP servers | Name is the tool prefix; replaces the TOML file in week 2 |
+| `policies` | Allow/deny per agent, server, and tool (blank: all tools) | Deny beats allow; no rule means safe defaults: read yes, write and delete no |
+| `audit_log` | Every agent request, including denials and failures | Append-only; secrets blanked; large arguments stored as size plus hash; hash-chain columns for week 2 |
+| `events` | Every change, by a person or detected by the gateway | Append-only; who, what, why, before and after |
+
+- **Why SHA-256 for keys, not bcrypt:** bcrypt is slow on purpose to protect guessable human passwords. API keys are long and random, so they can't be guessed, and a fast hash lets the gateway look a key up on every call.
+- **Current state vs history:** `disabled_at` answers "is it blocked now?" quickly; the `events` table keeps every change, so nothing is overwritten.
+- **One events table, not two:** changes made by people and outages the gateway detects are both "something changed", told apart by the `actor` column. Only changes are recorded, not every reconnect attempt.
+- **The audit log records what was done, not the data.** A `write_file` call's argument *is* the file; storing it would duplicate the file and possibly private text. Large values become `<1048576 bytes, sha256 a91f...>`, which proves what was written without keeping it.
+- **At a million calls:** about 0.5 GB and 12 inserts a second, which PostgreSQL handles easily. Built now: indexes on time and on agent + time. The scale path, documented but not built: monthly partitions, a retention period with archiving, and Kafka for audit writes (already in the plan). Trade-off for week 2: the hash chain forces one-at-a-time inserts, so at much larger scale you'd chain per day or per batch.
+- **The database enforces the rules too:** unique names, allow/deny only, no `__` in server names, http(s) URLs only, one "all tools" rule per agent and server (`UNIQUE NULLS NOT DISTINCT`), and no "denied" row with a result.
+
+### Test results
+- Migrations: a second run did nothing; all six rolled back cleanly and re-applied.
+- As the `gateway` login: reading settings and adding log rows worked. Changing, deleting, or emptying the logs, changing settings, giving itself a permission, creating or dropping tables, and a wrong password were all refused by the database.
+- Every rule above rejected bad data.
+- Data survived a restart. Memory: 23 MB of 384.
+
+---
+
+## 12. Still to decide
+
+Week 2: control. Each will be added here once decided.
+
+- How the gateway talks to PostgreSQL (the Python driver), and moving the upstream list from the TOML file into the database.
+- API-key authentication on every request.
+- Permissions: read, write, and destructive defaults, plus the allow/deny rules.
+- Rate limiting with Redis.
+- Writing the audit log, including the hash chain and redaction.
+- Idempotency keys for the notes server.

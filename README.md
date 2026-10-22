@@ -11,7 +11,7 @@ Week 1 is in progress. The gateway routes agents' calls to both upstream MCP ser
 | Gateway (`gateway/`) | Running in Docker: one merged tool list, routing by prefix, reconnects to upstreams |
 | Notes MCP server (`servers/notes`) | Running in Docker, notes saved to a volume, reachable only through the gateway |
 | Filesystem MCP server (`servers/filesystem`) | Running in Docker behind Supergateway, limited to an `exports` volume, reachable only through the gateway |
-| PostgreSQL schema | Not started |
+| PostgreSQL (`db/`) | Running in Docker with the schema in place; the gateway starts using it in week 2 |
 
 ## Requirements
 
@@ -20,16 +20,27 @@ Week 1 is in progress. The gateway routes agents' calls to both upstream MCP ser
 
 ## Run it
 
+First time only, create `.env` with two database passwords (it's git-ignored):
+
+```bash
+cp .env.example .env
+# then replace both "change-me" values, e.g. with: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Then:
+
 ```bash
 docker compose up -d --build
 ```
+
+This also runs any pending database migrations (the `migrate` service runs them and exits).
 
 Agents connect to the gateway at `http://localhost:8000/mcp` (Streamable HTTP), bound to the Mac's loopback only. It's the only way in: the upstream servers have no published ports.
 
 `GET http://localhost:8000/health` shows whether each upstream is connected, for example `{"status": "ok", "upstreams": {"notes": "up", "fs": "up"}}`.
 
 - `docker compose down` stops everything and keeps saved notes and exported files.
-- `docker compose down -v` also deletes them (the `notes-data` and `exports` volumes).
+- `docker compose down -v` also deletes them, and the database (the `notes-data`, `exports`, and `pgdata` volumes).
 
 ### Test with MCP Inspector
 
@@ -85,9 +96,33 @@ The official [`@modelcontextprotocol/server-filesystem`](https://www.npmjs.com/p
 - It has no write size limit, and Supergateway has no Host-header check. Both are reasons the gateway, not the upstream, will enforce limits and be the only way in.
 - Both packages and their 165 dependencies are pinned in `servers/filesystem/package-lock.json` and installed with `npm ci --ignore-scripts`.
 
+## Database
+
+PostgreSQL 18 in its own container, with no published port. To look inside:
+
+```bash
+docker compose exec postgres psql -U migrator -d gateway
+```
+
+| Table | What it holds |
+| --- | --- |
+| `agents` | The agents allowed to use the gateway. Disabled by stamping a date, never deleted |
+| `api_keys` | A SHA-256 hash of each agent's keys, never the key itself. Several per agent, for rotation |
+| `upstreams` | The MCP servers behind the gateway; the name is the tool prefix. Replaces `gateway/upstreams.toml` in week 2 |
+| `policies` | Allow or deny per agent, upstream, and tool (blank tool: all of them). Deny beats allow |
+| `audit_log` | One row per agent request, including denials and failures. Large arguments are stored as size plus hash |
+| `events` | Every change, by a person or detected by the gateway (for example an upstream going down) |
+
+- **Two logins.** `migrator` owns the tables and is used only for migrations. `gateway` can read the settings tables and only add rows to `audit_log` and `events`: the database refuses any change or delete, so the logs can't be erased even through a compromised gateway.
+- **Migrations** are plain SQL files in `db/migrations`, run in order by [dbmate](https://github.com/amacneil/dbmate). Each has an `up` and a `down` part. After every run dbmate writes the full current schema to `db/schema.sql`.
+  - Run pending migrations: `docker compose run --rm migrate`
+  - Undo the latest one: `docker compose run --rm migrate rollback`
+- **Passwords** come from `.env`. Compose refuses to start if one is missing. The `gateway` login is created by `db/init/01-gateway-login.sh` the first time the volume is initialized.
+- **Sized for a small machine:** 64 MB of cache, at most 20 connections, 384 MB memory cap.
+
 ## Container hardening
 
-All three containers run as a non-root user, with a read-only filesystem (only their data volume and an in-memory `/tmp` are writable), no Linux capabilities, `no-new-privileges`, and a 256 MB memory cap.
+All containers run as a non-root user, with a read-only filesystem (only their data volume and an in-memory `/tmp` are writable), no Linux capabilities, `no-new-privileges`, and a memory cap (256 MB; PostgreSQL 384 MB; the migration runner 128 MB).
 
 ## Layout
 
@@ -103,6 +138,10 @@ servers/notes/Dockerfile             Two-stage image: uv installs the locked dep
 servers/filesystem/package.json      Pinned Filesystem server and Supergateway
 servers/filesystem/package-lock.json Every Node dependency, locked
 servers/filesystem/Dockerfile        Node image that runs Supergateway in front of the Filesystem server
+db/migrations/                       Numbered SQL migrations, one per table, run by dbmate
+db/schema.sql                        The full current schema, written by dbmate after each run
+db/init/01-gateway-login.sh          Creates the gateway's database login on first start
+.env.example                         Template for .env (the database passwords)
 pyproject.toml, uv.lock              One locked set of Python dependencies for the whole repo
 PLAN.md                              The 4-week plan and progress
 DECISIONS.md                         Every design decision, its trade-offs, and interview notes
