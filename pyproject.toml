@@ -7,3 +7,19 @@ dependencies = [
     "mcp==2.3.0",
     "uvicorn>=0.54.0",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Lets tests import the gateway package from the repo root.
+pythonpath = ["."]
+# Plain `uv run pytest` runs only the fast tests; `uv run pytest -m system` runs the
+# full-system tests against a throwaway copy of the Docker stack.
+addopts = "-m 'not system'"
+markers = [
+    "system: full-system tests that start a throwaway copy of the Docker stack (slow)",
+]

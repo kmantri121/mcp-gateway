@@ -2,7 +2,7 @@
 
 Every design decision in this project, why it was made, what it cost, and how to explain it in an interview. Read it top to bottom before an interview; each section stands on its own if you only have five minutes.
 
-Last updated: 23 Oct 2026 (database built; week 1 complete).
+Last updated: 23 Oct 2026 (regression tests added; week 1 complete).
 
 ## Contents
 
@@ -17,7 +17,8 @@ Last updated: 23 Oct 2026 (database built; week 1 complete).
 9. [Terms to know](#9-terms-to-know)
 10. [Gateway: connecting to upstreams](#10-gateway-connecting-to-upstreams)
 11. [Database](#11-database)
-12. [Still to decide](#12-still-to-decide)
+12. [Regression tests](#12-regression-tests)
+13. [Still to decide](#13-still-to-decide)
 
 ---
 
@@ -65,7 +66,9 @@ Your Mac
 ```
 
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
-- All three containers: non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, 256 MB memory cap.
+- All four containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB).
+- The gateway pings both upstreams every 10 seconds.
+- Regression tests: `uv run pytest` (55 fast tests, under a second) and `uv run pytest -m system` (19 full-system tests, about 75 seconds, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
 - PostgreSQL uses about 23 MB of its 384 MB cap.
 - Not built yet: API keys, permissions, rate limits, audit writing (week 2).
@@ -107,7 +110,7 @@ Your Mac
 
 ### `delete_note`, and ids from a counter
 - **Why delete:** the policy work needs a destructive tool on a server I control.
-- **The bug it would have caused:** ids were `len(notes) + 1`. Add 1, 2, 3, delete 2, and the next id is `len + 1 = 3`, which is still in use. A counter (`itertools.count`) only goes up, like a database `SERIAL`, and restarts from the highest saved id.
+- **The bug it would have caused:** ids were `len(notes) + 1`. Add 1, 2, 3, delete 2, and the next id is `len + 1 = 3`, which is still in use. A counter only goes up, like a database `SERIAL`, and is saved in the file with the notes. (It first restarted from the highest saved id, which reused a deleted note's id after a restart; the regression tests caught that, see section 12.)
 - **Notes are a `dict[int, Note]`:** delete by id is a direct lookup, and dicts keep insertion order, so "newest first" search still works.
 
 ### Deleting a missing id is an error
@@ -191,7 +194,7 @@ Your Mac
 ### Findings that make the gateway's job concrete
 - **No write size limit** in the Filesystem server, so the gateway will enforce one (for example 100 KB on `write_file`).
 - **Roots:** the Filesystem server replaces its allowed folders with whatever the client sends through the Roots feature. The gateway must never pass an agent's Roots through to an upstream.
-- **No Host check in Supergateway,** unlike the notes server. One more reason the upstream ports will be closed and only the gateway reachable.
+- **No Host check in Supergateway,** unlike the notes server. One more reason the upstream ports are closed and only the gateway is reachable.
 - **Testing result:** seven escape attempts were all refused. They included `/etc/passwd`, `../` traversal, `/tmp`, and the notes volume's path.
 
 ---
@@ -206,10 +209,10 @@ Your Mac
 - **Why:** the program is PID 1 and gets the stop signal directly, so `docker stop` shuts it down cleanly. With the shell form, the shell would get the signal and Docker would kill the program after 10 seconds.
 - The Filesystem image keeps its fixed arguments in `ENTRYPOINT` and the log level in `CMD`. Docker appends `CMD` to `ENTRYPOINT`, so compose can change the log level without a shell wrapper.
 
-### Lockdown for every upstream container
+### Lockdown for every container
 | Setting | What it does | Why |
 |---|---|---|
-| Non-root user | The process runs as `app` or `node` | A bug in the server doesn't get root inside the container |
+| Non-root user | The process runs as `app`, `node`, or `postgres` (uid 70, started as that user so it needs no capabilities) | A bug in the server doesn't get root inside the container |
 | Code owned by root | The runtime user can run the code but not change it | A compromised process can't rewrite itself |
 | `read_only: true` | Only the data volume and `/tmp` are writable | Even if a path check fails, there's nowhere else to write |
 | `tmpfs: /tmp` | A small in-memory `/tmp` | Some libraries expect a writable temp folder |
@@ -252,6 +255,7 @@ Short, true stories that show how you work. Each one is a problem found by readi
 10. **The dot that would have broken every agent.** The plan said `notes.search`. Claude and OpenAI only allow `a-z A-Z 0-9 _ -` in tool names, so the gateway uses `notes__search_notes`.
 11. **A data folder that moved.** PostgreSQL 18 keeps its data in `/var/lib/postgresql`, not `.../data` as in older versions and most tutorials. I inspected the image before writing the volume line, because the old path silently loses data on restart.
 12. **Store what was done, not the data.** Logging a `write_file` call's arguments would have copied every file into the audit log. Large values are stored as size plus hash instead, which proves what was written without keeping it.
+13. **Tests found what manual testing missed.** The first regression run caught ids being reused after a restart (when the highest note was deleted) and showed the gateway couldn't notice a stopped server until an agent hit it. Both fixed: a saved counter, and a 10-second ping.
 
 ---
 
@@ -278,8 +282,29 @@ Isolation and independence. Each upstream has its own data, memory cap, and fail
 **Why does `docker compose down` keep your data?**
 `down` removes containers and networks, not named volumes. `down -v` removes volumes too.
 
+**Why not use the SDK's built-in multi-server helper?**
+I read its code. It never reconnects, never refreshes tool lists, lets each server choose its own prefix, and fails startup if one server is down. A gateway needs all four, so I wrote a small manager on top of the SDK's `Client`.
+
+**An upstream dies in the middle of a call. What does the agent see?**
+"Lost the connection; the call may or may not have run." No automatic retry, because the server might have done it. The upstream's tools disappear from the list, the gateway reconnects in the background, and they come back on their own.
+
+**Why `notes__search_notes` and not `notes.search_notes`?**
+Model APIs only allow letters, digits, underscore, and hyphen in tool names, so a dot would break agents. Double underscore because tool names already contain single ones; the gateway splits at the first `__`.
+
+**What happens with a million API calls?**
+About half a gigabyte and 12 inserts a second, which PostgreSQL handles easily. Indexes keep searches fast. For real scale: monthly partitions, a retention period with archiving, and moving audit writes to Kafka.
+
+**How can an append-only audit log be trusted?**
+The gateway's database login can only insert, so even a compromised gateway can't edit or delete rows; the database refuses. In week 2 each row also stores the previous row's hash, so a change by someone with more access breaks the chain.
+
+**How do you test failures like a server crashing?**
+The system tests start a throwaway copy of the whole stack and really restart, stop, and freeze containers while calls go through the gateway, then check what the agent sees. The copy is deleted afterwards, so real data is never touched.
+
+**How does the gateway know a server is down?**
+It pings every upstream every 10 seconds, with 5 seconds to answer. A failed ping marks it down and hides its tools before any agent hits it. Before the regression tests, it only noticed when an agent's call failed.
+
 **What would you change for production?**
-- Close the upstream ports, so only the gateway is reachable.
+- Add API keys, permissions, rate limits, and the audit log (week 2).
 - Pin base images by digest, not just tag.
 - Put the notes data in PostgreSQL.
 - Ship logs centrally with redaction.
@@ -306,6 +331,8 @@ Isolation and independence. Each upstream has its own data, memory cap, and fail
 | **Migration** | A numbered SQL file that changes the database; a tool runs the missing ones in order |
 | **Append-only** | Rows can be added but never changed or deleted |
 | **Hash (SHA-256)** | A fixed-size fingerprint of some data; you can't get the data back from it |
+| **Idempotency key** | A unique id per request, so a server that sees the same id twice returns the first result instead of acting again |
+| **Health check (ping)** | A tiny "are you there?" message sent on a timer, so a dead server is noticed before a user hits it |
 | **Supply-chain attack** | Malicious code arriving through a dependency, often via install scripts |
 
 ---
@@ -335,6 +362,7 @@ Approved and built 22 Oct 2026. Covers the connections, the tool names, and how 
 - **To verify when built:** many agents' calls share one connection; MCP gives each request its own id, so they shouldn't block each other, but this gets a concurrency test.
 
 ### When an upstream is down
+- **Noticed within about 10 seconds** by a ping to each upstream (added after the regression tests showed the gateway otherwise only noticed when an agent's call failed).
 - The gateway still starts and keeps serving the other upstream, retrying the broken one in the background with growing gaps.
 - Its tools are left out of the tool list until it's back. This answers the plan's design question: listing tools that can't work only leads agents into failed calls.
 - A call to one of its tools fails at once with "upstream unavailable" instead of waiting for a timeout.
@@ -442,7 +470,31 @@ Decided one question at a time and built 23 Oct 2026. The gateway starts using i
 
 ---
 
-## 12. Still to decide
+## 12. Regression tests
+
+Added 23 Oct 2026, before week 2, so new work can't quietly break what already works.
+
+| Choice | Why | Say it in an interview |
+|---|---|---|
+| **Two kinds of tests** | Fast ones catch logic bugs in seconds; full-system ones prove the pieces work together | "Fast unit tests catch logic bugs in seconds; full-stack tests replay real failures like a server crashing mid-call." |
+| **pytest, development-only** | The standard tool; async tests use anyio's plugin, which was already installed | "Test tooling is a dev-only dependency, so it never ships in the production images." |
+| **A throwaway copy of the stack** | Own project name, volumes, random passwords, port 18000; deleted afterwards even on failure | "Integration tests run against an isolated, throwaway copy of the stack, so they're repeatable and never touch real data." |
+| **Fast by default** | `uv run pytest` takes seconds; `-m system` about 75 s | "Unit tests run by default; the slower system tests are one flag away and run before every commit, and in CI." |
+
+- **What the fast tests cover (55):** notes tools, validation, ids, saving and the old file format (the notes server runs in-process with a temp file); config rules; tool naming and routing; and every retry, timeout, and health-check rule, using a fake upstream connection that can be told to fail in specific ways.
+- **What the system tests cover (19):** only the gateway is exposed; all 17 tools; restarts, a stopped server, a frozen server, 50 concurrent calls; escape attempts; Supergateway logging no file contents; migrations; and the gateway's database login being refused every change.
+- **Stable:** the full suite passed twice in a row before being called done.
+
+### What the tests found on their first run
+1. **A real bug: ids could be reused after a restart.** Add notes 1 and 2, delete 2, restart: the server derived the next id from the highest saved one, 1, and handed out 2 again. The manual test had only deleted a note that wasn't the highest. **Fix:** save the counter in the file with the notes, like a database sequence. The old file format still loads and converts on the next save; verified on the real data (next id 11 after highest-ever 10, then kept at 12 after deleting 11).
+2. **A real gap: the gateway only noticed a dead upstream when an agent's call failed on it.** The notes server uses the newer protocol with no lasting connection, so nothing told the gateway it had stopped; its tools stayed listed. **Fix (approved):** the gateway pings each upstream every 10 seconds, with 5 seconds to answer, and hides it as soon as a ping fails. Side effect: the pings keep the Filesystem server's 30-minute idle session from expiring.
+3. **Mistakes in the tests themselves,** which a second run also caught: waiting on the gateway's health page instead of the container after a restart, a stopped server not restarted when its test failed, and treating a still-running container's exit code 0 as "finished". Fixed, then two clean runs in a row.
+
+- **Say it:** *"Writing the regression suite found a real id-reuse bug that manual testing missed, and showed the gateway couldn't notice a dead server until a user hit it, so I added a health check."*
+
+---
+
+## 13. Still to decide
 
 Week 2: control. Each will be added here once decided.
 

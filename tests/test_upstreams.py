@@ -1,0 +1,224 @@
+"""Gateway routing, naming, and retry rules, using a fake upstream connection. No Docker."""
+
+import anyio
+import pytest
+from mcp.shared.exceptions import MCPError
+from mcp.types import CONNECTION_CLOSED, CallToolResult, TextContent, Tool
+
+from gateway import upstreams
+from gateway.config import UpstreamConfig
+from gateway.upstreams import OutcomeUnknown, Upstream, Upstreams, UpstreamUnavailable, _session_expired
+
+pytestmark = pytest.mark.anyio
+
+
+class FakeClient:
+    """Stands in for an upstream connection. Each call uses the next behaviour:
+    an exception to raise, "hang" to never answer, or nothing to succeed."""
+
+    def __init__(self, *behaviours, ping_fails=False):
+        self.behaviours = list(behaviours)
+        self.calls = []
+        self.pings = 0
+        self.ping_fails = ping_fails
+
+    async def send_ping(self):
+        self.pings += 1
+        if self.ping_fails:
+            raise ConnectionError("no answer")
+
+    async def call_tool(self, name, arguments):
+        self.calls.append(name)
+        behaviour = self.behaviours.pop(0) if self.behaviours else None
+        if isinstance(behaviour, BaseException):
+            raise behaviour
+        if behaviour == "hang":
+            await anyio.sleep_forever()
+        return CallToolResult(content=[TextContent(type="text", text=f"ran {name}")])
+
+
+def tool(name):
+    return Tool(name=name, input_schema={"type": "object"})
+
+
+def connect(upstream, client, tool_names=("search_notes",)):
+    """Do what Upstream.run() does once a connection is open."""
+    upstream.client = client
+    upstream.tools = {n: tool(n) for n in tool_names}
+    upstream._lost = anyio.Event()
+    upstream._ready.set()
+
+
+def connected_upstream(client, name="notes", tool_names=("search_notes",)):
+    upstream = Upstream(UpstreamConfig(name, f"http://{name}/mcp"))
+    connect(upstream, client, tool_names)
+    return upstream
+
+
+# --- telling an expired session apart from a timeout --------------------------------------
+
+@pytest.mark.parametrize(
+    ("code", "message", "expired"),
+    [
+        (-32001, "Session not found", True),  # what Supergateway sends
+        (-32600, "Session terminated", True),  # what the SDK reports for a bare 404
+        (-32001, "Request 'tools/call' timed out", False),  # same code, but a timeout
+        (CONNECTION_CLOSED, "Connection closed", False),
+        (-32602, "Unknown tool: x", False),
+    ],
+)
+def test_session_expired_needs_the_code_and_the_word_session(code, message, expired):
+    assert _session_expired(MCPError(code=code, message=message)) is expired
+
+
+# --- retry rules ---------------------------------------------------------------------------
+
+async def test_expired_session_reconnects_and_retries_once():
+    old = FakeClient(MCPError(code=-32001, message="Session not found"))
+    new = FakeClient()
+    upstream = connected_upstream(old)
+
+    async def reconnect():  # plays the part of run(): notice the drop, open a new connection
+        await upstream._lost.wait()
+        connect(upstream, new)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(reconnect)
+        result = await upstream.call_tool("search_notes", {})
+
+    assert not result.is_error
+    assert (old.calls, new.calls) == (["search_notes"], ["search_notes"])
+
+
+async def test_expired_session_without_a_reconnect_reports_unavailable(monkeypatch):
+    monkeypatch.setattr(upstreams, "RECONNECT_WAIT_SECONDS", 0.05)
+    client = FakeClient(MCPError(code=-32001, message="Session not found"))
+    upstream = connected_upstream(client)
+    with pytest.raises(UpstreamUnavailable, match="did not run"):
+        await upstream.call_tool("search_notes", {})
+    assert client.calls == ["search_notes"]
+    assert upstream.client is None  # marked down
+
+
+async def test_our_timeout_is_never_retried(monkeypatch):
+    monkeypatch.setattr(upstreams, "CALL_TIMEOUT_SECONDS", 0.05)
+    client = FakeClient("hang")
+    upstream = connected_upstream(client)
+    with pytest.raises(OutcomeUnknown, match="may or may not have run"):
+        await upstream.call_tool("search_notes", {})
+    assert client.calls == ["search_notes"]
+    assert upstream.client is client  # a slow answer doesn't mean the connection is dead
+
+
+async def test_sdk_timeout_with_code_32001_is_not_mistaken_for_an_expired_session():
+    client = FakeClient(MCPError(code=-32001, message="Request 'tools/call' timed out"))
+    upstream = connected_upstream(client)
+    with pytest.raises(MCPError, match="timed out"):
+        await upstream.call_tool("search_notes", {})
+    assert client.calls == ["search_notes"]  # not retried
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [MCPError(code=CONNECTION_CLOSED, message="Connection closed"), RuntimeError("socket reset mid-call")],
+)
+async def test_connection_lost_mid_call_is_unknown_and_not_retried(failure):
+    client = FakeClient(failure)
+    upstream = connected_upstream(client)
+    with pytest.raises(OutcomeUnknown, match="may or may not have run"):
+        await upstream.call_tool("search_notes", {})
+    assert client.calls == ["search_notes"]
+    assert upstream.client is None  # dropped, so run() reconnects
+    assert upstream._lost.is_set()
+
+
+async def test_an_ordinary_error_from_the_upstream_passes_through_unchanged():
+    client = FakeClient(MCPError(code=-32602, message="Invalid params"))
+    upstream = connected_upstream(client)
+    with pytest.raises(MCPError, match="Invalid params"):
+        await upstream.call_tool("search_notes", {})
+    assert upstream.client is client
+
+
+async def test_a_down_upstream_fails_fast_without_sending():
+    upstream = Upstream(UpstreamConfig("notes", "http://notes/mcp"))
+    with pytest.raises(UpstreamUnavailable, match="was not sent"):
+        await upstream.call_tool("search_notes", {})
+
+
+# --- the 10-second health check ------------------------------------------------------------
+
+async def test_a_failed_ping_drops_the_connection(monkeypatch):
+    monkeypatch.setattr(upstreams, "HEALTH_CHECK_SECONDS", 0.01)
+    client = FakeClient(ping_fails=True)
+    upstream = connected_upstream(client)
+    with anyio.fail_after(1):
+        await upstream._watch(client)  # returns, so run() drops this connection and reconnects
+    assert client.pings == 1
+
+
+async def test_a_healthy_upstream_keeps_its_connection(monkeypatch):
+    monkeypatch.setattr(upstreams, "HEALTH_CHECK_SECONDS", 0.01)
+    client = FakeClient()
+    upstream = connected_upstream(client)
+    with anyio.move_on_after(0.2):
+        await upstream._watch(client)
+        pytest.fail("_watch returned while every ping succeeded")
+    assert client.pings >= 5
+
+
+# --- the merged tool list and routing ------------------------------------------------------
+
+def gateway_with(**clients):
+    gw = Upstreams([UpstreamConfig(name, f"http://{name}/mcp") for name in clients])
+    for name, (client, tool_names) in clients.items():
+        if client is not None:
+            connect(gw._by_name[name], client, tool_names)
+    return gw
+
+
+def test_tool_names_get_their_upstreams_prefix():
+    gw = gateway_with(notes=(FakeClient(), ["search_notes", "add_note"]), fs=(FakeClient(), ["write_file"]))
+    assert [t.name for t in gw.list_tools()] == ["notes__search_notes", "notes__add_note", "fs__write_file"]
+
+
+def test_only_the_name_changes():
+    original = Tool(name="write_file", description="Write a file.", input_schema={"type": "object", "required": ["path"]})
+    gw = gateway_with(fs=(FakeClient(), []))
+    gw._by_name["fs"].tools = {"write_file": original}
+    (merged,) = gw.list_tools()
+    assert merged.model_dump(exclude={"name"}) == original.model_dump(exclude={"name"})
+
+
+def test_names_too_long_for_model_apis_are_skipped():
+    gw = gateway_with(fs=(FakeClient(), ["ok", "x" * 61]))  # "fs__" + 61 = 65 characters
+    assert [t.name for t in gw.list_tools()] == ["fs__ok"]
+
+
+def test_a_down_upstream_contributes_no_tools():
+    gw = gateway_with(notes=(FakeClient(), ["search_notes"]), fs=(None, []))
+    assert [t.name for t in gw.list_tools()] == ["notes__search_notes"]
+    assert gw.status() == {"notes": "up", "fs": "down"}
+
+
+async def test_calls_are_routed_by_prefix():
+    notes, fs = FakeClient(), FakeClient()
+    gw = gateway_with(notes=(notes, ["search_notes"]), fs=(fs, ["write_file"]))
+    await gw.call_tool("fs__write_file", {"path": "x"})
+    assert (notes.calls, fs.calls) == ([], ["write_file"])
+
+
+@pytest.mark.parametrize("name", ["nope__thing", "notes__not_listed", "notes", "search_notes", "notes__"])
+async def test_unknown_or_unlisted_tools_are_refused_before_any_upstream(name):
+    notes = FakeClient()
+    gw = gateway_with(notes=(notes, ["search_notes"]))
+    with pytest.raises(MCPError, match="Unknown tool"):
+        await gw.call_tool(name, {})
+    assert notes.calls == []
+
+
+async def test_failures_reach_the_agent_as_readable_tool_errors():
+    gw = gateway_with(notes=(None, []))
+    result = await gw.call_tool("notes__search_notes", {})
+    assert result.is_error
+    assert "unavailable" in result.content[0].text

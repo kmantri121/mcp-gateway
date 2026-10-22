@@ -4,7 +4,6 @@ Notes are kept in memory and saved to a JSON file after every change, so they
 survive restarts. The file path comes from NOTES_FILE.
 """
 
-import itertools
 import json
 import os
 from datetime import UTC, datetime
@@ -29,22 +28,32 @@ class Note(BaseModel):
 NOTES_FILE = Path(os.environ.get("NOTES_FILE", "notes.json"))
 
 
-def _load() -> dict[int, Note]:
+def _load() -> tuple[dict[int, Note], int]:
+    """Return the saved notes and the next id to hand out."""
     # A missing file means a fresh start. A corrupt file raises and stops the server,
     # because starting empty would overwrite the real notes on the next save.
     if not NOTES_FILE.exists():
-        return {}
-    notes = [Note.model_validate(item) for item in json.loads(NOTES_FILE.read_text())]
-    return {note.id: note for note in notes}
+        return {}, 1
+    data = json.loads(NOTES_FILE.read_text())
+    if isinstance(data, list):
+        # The first file format: a plain list of notes, with no saved counter.
+        data = {"next_id": max((item["id"] for item in data), default=0) + 1, "notes": data}
+    notes = {note.id: note for note in (Note.model_validate(item) for item in data["notes"])}
+    next_id = data["next_id"]
+    if not isinstance(next_id, int) or next_id <= max(notes, default=0):
+        raise ValueError(f"{NOTES_FILE}: next_id {next_id!r} must be above every saved note id.")
+    return notes, next_id
 
 
-def _save(notes: dict[int, Note]) -> None:
+def _save(notes: dict[int, Note], next_id: int) -> None:
     # Write a temp file in the same directory, flush it to disk, then rename it over
     # the old file. The rename is atomic, so a crash leaves either the old file or
     # the new one, never a half-written one.
     tmp = NOTES_FILE.with_name(NOTES_FILE.name + ".tmp")
     with tmp.open("w") as f:
-        json.dump([note.model_dump(mode="json") for note in notes.values()], f)
+        # The counter is saved with the notes: deriving it from the highest saved id would
+        # hand out a deleted note's id again after a restart.
+        json.dump({"next_id": next_id, "notes": [note.model_dump(mode="json") for note in notes.values()]}, f)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, NOTES_FILE)
@@ -62,9 +71,8 @@ server = MCPServer(
 # could interleave and hand out the same id or overwrite each other's save.
 # Each write saves the new state first and changes memory only if the save worked,
 # so memory and the file never disagree.
-_notes: dict[int, Note] = _load()
 # Ids only ever go up, so an id is never reused after a delete or a restart.
-_next_id = itertools.count(max(_notes, default=0) + 1)
+_notes, _next_id = _load()
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False))
@@ -75,9 +83,11 @@ async def add_note(
     text = text.strip()
     if not text:
         raise ToolError("Note text must not be blank.")
-    note = Note(id=next(_next_id), text=text, created_at=datetime.now(UTC))
-    _save({**_notes, note.id: note})
+    global _next_id
+    note = Note(id=_next_id, text=text, created_at=datetime.now(UTC))
+    _save({**_notes, note.id: note}, note.id + 1)
     _notes[note.id] = note
+    _next_id = note.id + 1
     return note
 
 
@@ -102,7 +112,7 @@ async def delete_note(
     note = _notes.get(note_id)
     if note is None:
         raise ToolError(f"Note {note_id} not found.")
-    _save({k: v for k, v in _notes.items() if k != note_id})
+    _save({k: v for k, v in _notes.items() if k != note_id}, _next_id)
     del _notes[note_id]
     return note
 

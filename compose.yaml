@@ -46,9 +46,10 @@ services:
     build:
       context: .
       dockerfile: gateway/Dockerfile
-    # The one way in for agents, on the Mac's loopback only.
+    # The one way in for agents, on the Mac's loopback only. GATEWAY_PORT lets the
+    # system tests run a second, throwaway copy of the stack next to this one.
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${GATEWAY_PORT:-8000}:8000"
     # Start order only. The gateway doesn't wait for upstreams to be healthy: it starts
     # anyway and connects to each one as soon as it's up.
     depends_on:

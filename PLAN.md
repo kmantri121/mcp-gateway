@@ -55,7 +55,8 @@ Design questions: What goes wrong if the rate limiter is not atomic? How do cach
 ## Week 3: tests and CI
 
 - [ ] Unit tests for the policy checks and the rate limiter
-- [ ] An integration test that starts the Compose stack and makes real MCP calls through the gateway
+- [x] An integration test that starts the Compose stack and makes real MCP calls through the gateway
+  - [x] Done early as a regression suite (23 Oct): 55 fast tests and 19 full-system tests against a throwaway copy of the stack; found and fixed a reused-id bug and a gap in noticing dead upstreams
 - [ ] A concurrency test that fires many simultaneous calls at an agent with a small limit and checks that exactly the allowed number succeed
 - [ ] GitHub Actions: run all tests on every pull request; on merge to main, build the image for `linux/amd64` and `linux/arm64` with `docker buildx` and push it to GitHub Container Registry
 

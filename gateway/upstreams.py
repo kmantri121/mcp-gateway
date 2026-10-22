@@ -1,8 +1,9 @@
 """Connections from the gateway to its upstream MCP servers.
 
-Each upstream gets one long-lived Client, owned by its own background task. If that
-connection dies, only its task fails: the upstream is marked down and reconnects with
-growing gaps, while calls to it fail fast with a clear error.
+Each upstream gets one long-lived Client, owned by its own background task. That task
+pings the upstream every 10 seconds, so a dead upstream is noticed before an agent trips
+over it. If the connection dies, only its task fails: the upstream is marked down and
+reconnects with growing gaps, while calls to it fail fast with a clear error.
 """
 
 import logging
@@ -21,6 +22,8 @@ SEPARATOR = "__"
 # The stricter of the model APIs' rules (OpenAI: 64 characters; Claude allows 128).
 _VALID_TOOL_NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 CALL_TIMEOUT_SECONDS = 30
+HEALTH_CHECK_SECONDS = 10
+PING_TIMEOUT_SECONDS = 5
 RECONNECT_WAIT_SECONDS = 5
 BACKOFF_MAX_SECONDS = 30
 
@@ -71,12 +74,25 @@ class Upstream:
                     self._ready.set()
                     log.info("upstream %s: connected, %d tools", self.name, len(tools))
                     delay = 0.0
-                    await self._lost.wait()
+                    await self._watch(client)
             except Exception as exc:  # includes the ExceptionGroup a dying connection raises
                 log.warning("upstream %s: down (%s)", self.name, _describe(exc))
             self._mark_down()
             await anyio.sleep(delay)
             delay = min(max(delay * 2, 1.0), BACKOFF_MAX_SECONDS)
+
+    async def _watch(self, client: Client) -> None:
+        """Return when this connection should be replaced: a call dropped it, or a ping failed."""
+        while True:
+            with anyio.move_on_after(HEALTH_CHECK_SECONDS):
+                await self._lost.wait()
+                return
+            try:
+                with anyio.fail_after(PING_TIMEOUT_SECONDS):
+                    await client.send_ping()
+            except Exception as exc:
+                log.warning("upstream %s: ping failed (%s)", self.name, _describe(exc))
+                return
 
     def _mark_down(self) -> None:
         if self._ready.is_set():

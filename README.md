@@ -4,7 +4,7 @@ A gateway that sits between AI agents and the MCP servers they use, so every too
 
 ## Status
 
-Week 1 is in progress. The gateway routes agents' calls to both upstream MCP servers. Authentication, permissions, rate limits, and auditing come in week 2.
+Week 1 is complete. The gateway routes agents' calls to both upstream MCP servers, PostgreSQL holds the schema for week 2, and a regression suite guards all of it. Authentication, permissions, rate limits, and auditing come in week 2.
 
 | Component | State |
 | --- | --- |
@@ -12,6 +12,7 @@ Week 1 is in progress. The gateway routes agents' calls to both upstream MCP ser
 | Notes MCP server (`servers/notes`) | Running in Docker, notes saved to a volume, reachable only through the gateway |
 | Filesystem MCP server (`servers/filesystem`) | Running in Docker behind Supergateway, limited to an `exports` volume, reachable only through the gateway |
 | PostgreSQL (`db/`) | Running in Docker with the schema in place; the gateway starts using it in week 2 |
+| Tests (`tests/`) | 55 fast tests and 19 full-system tests, all passing |
 
 ## Requirements
 
@@ -62,6 +63,7 @@ npx @modelcontextprotocol/inspector --cli http://localhost:8000/mcp --transport 
 - **Routing.** A call goes to the upstream named by its prefix, and only for tools that upstream listed. Anything else is refused as an unknown tool.
 - **Upstreams** are listed in `gateway/upstreams.toml`. The table name becomes the prefix.
 - **One long-lived connection per upstream,** shared by every agent call, each in its own background task so one failing connection can't affect the rest.
+- **Health check.** The gateway pings each upstream every 10 seconds (5 s to answer), so a dead upstream is noticed before an agent trips over it. The pings also keep the Filesystem server's 30-minute idle session alive.
 - **When an upstream is down** the gateway still starts, hides that upstream's tools, fails its calls at once with a clear message, and reconnects in the background (1 s, 2 s, 4 s ... up to 30 s apart).
 - **Retries.** A call is retried once, after reconnecting, only when the upstream said it never ran it (an expired session). After a timeout or a dropped connection it's reported as "may or may not have run", and not retried.
 - **Timeouts.** Each forwarded call gets 30 seconds.
@@ -80,7 +82,7 @@ A small upstream written for this project.
 
 - Each tool carries MCP hint labels (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). The gateway will use them as defaults, not as the final word.
 - Notes are saved to `/data/notes.json` on the `notes-data` volume after every change. The file is written to a temp file and renamed into place, so a crash never leaves it half-written. A corrupt file stops the server at startup instead of being overwritten.
-- Ids only go up, so an id is never reused after a delete or a restart.
+- Ids only go up, so an id is never reused after a delete or a restart. The next id is saved in the file with the notes (`{"next_id": ..., "notes": [...]}`); files in the older plain-list format still load and are converted on the next save.
 - Invalid input returns a tool error (`isError: true`) with the reason, rather than crashing the server.
 - Requests whose `Host` isn't on its allow-list are rejected with HTTP 421 (DNS-rebinding protection). `ALLOWED_HOSTS` in `compose.yaml` adds `notes:*`, the name the gateway uses inside Docker.
 - `GET /health` returns `{"status": "ok"}` and backs the container's healthcheck.
@@ -120,6 +122,17 @@ docker compose exec postgres psql -U migrator -d gateway
 - **Passwords** come from `.env`. Compose refuses to start if one is missing. The `gateway` login is created by `db/init/01-gateway-login.sh` the first time the volume is initialized.
 - **Sized for a small machine:** 64 MB of cache, at most 20 connections, 384 MB memory cap.
 
+## Tests
+
+```bash
+uv run pytest            # fast tests: a few seconds, no Docker
+uv run pytest -m system  # full-system tests: about 75 seconds
+```
+
+- **Fast tests** (`tests/test_*.py`) check each piece on its own: the notes server (run in-process with a temporary file), the gateway's config, tool naming, routing, and the retry, timeout, and health-check rules (with a fake upstream connection).
+- **Full-system tests** (`tests/system/`) start a throwaway copy of the whole stack (Compose project `mcp-gateway-test`, gateway on port 18000, fresh volumes and random passwords), replay real failures (restarts, a stopped server, a frozen server, 50 concurrent calls, escape attempts, database permission attacks), then delete it, even if a test fails. The everyday stack and its data are never touched.
+- pytest is a development-only dependency; the Docker images don't include it.
+
 ## Container hardening
 
 All containers run as a non-root user, with a read-only filesystem (only their data volume and an in-memory `/tmp` are writable), no Linux capabilities, `no-new-privileges`, and a memory cap (256 MB; PostgreSQL 384 MB; the migration runner 128 MB).
@@ -142,6 +155,7 @@ db/migrations/                       Numbered SQL migrations, one per table, run
 db/schema.sql                        The full current schema, written by dbmate after each run
 db/init/01-gateway-login.sh          Creates the gateway's database login on first start
 .env.example                         Template for .env (the database passwords)
+tests/                               Fast tests; tests/system/ has the full-system tests
 pyproject.toml, uv.lock              One locked set of Python dependencies for the whole repo
 PLAN.md                              The 4-week plan and progress
 DECISIONS.md                         Every design decision, its trade-offs, and interview notes
