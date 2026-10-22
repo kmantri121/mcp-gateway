@@ -1,6 +1,6 @@
 # mcp-gateway
 
-A gateway that sits between AI agents and the MCP servers they use, so every tool call is authenticated, permission-checked, rate-limited, and logged. See [PLAN.md](PLAN.md) for the full plan.
+A gateway that sits between AI agents and the MCP servers they use, so every tool call is authenticated, permission-checked, rate-limited, and logged. See [PLAN.md](PLAN.md) for the full plan and [DECISIONS.md](DECISIONS.md) for every design decision and why it was made.
 
 ## Status
 
@@ -91,6 +91,7 @@ servers/filesystem/package-lock.json Every Node dependency, locked
 servers/filesystem/Dockerfile        Node image that runs Supergateway in front of the Filesystem server
 pyproject.toml, uv.lock              One locked set of Python dependencies for the whole repo
 PLAN.md                              The 4-week plan and progress
+DECISIONS.md                         Every design decision, its trade-offs, and interview notes
 ```
 
 ## License

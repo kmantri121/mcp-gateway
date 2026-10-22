@@ -1,0 +1,303 @@
+# Decisions
+
+Every design decision in this project, why it was made, what it cost, and how to explain it in an interview. Read it top to bottom before an interview; each section stands on its own if you only have five minutes.
+
+Last updated: 19 Oct 2026 (end of the upstream-servers milestone, week 1).
+
+## Contents
+
+1. [The pitch](#1-the-pitch)
+2. [What exists today](#2-what-exists-today)
+3. [Project setup](#3-project-setup)
+4. [Notes server](#4-notes-server)
+5. [Second upstream: the Filesystem server](#5-second-upstream-the-filesystem-server)
+6. [Containers and security](#6-containers-and-security)
+7. [Stories worth telling](#7-stories-worth-telling)
+8. [Likely interview questions](#8-likely-interview-questions)
+9. [Terms to know](#9-terms-to-know)
+10. [Still to decide](#10-still-to-decide)
+
+---
+
+## 1. The pitch
+
+**Why this project (about 30 seconds):**
+
+> Companies are starting to let AI agents use real tools through MCP: databases, ticketing, internal APIs. The open problem is control: who is this agent, is it allowed to use this tool, is it calling too often, and what did it do?
+>
+> So I built a gateway that sits between agents and their MCP servers. Every tool call goes through five steps: API key, permission, rate limit, forward with a timeout, and an audit log.
+>
+> It's backend work, not an AI wrapper. The gateway never calls a model. The hard parts are concurrency, authorization, and latency, and I can show numbers for them.
+
+**What it sits in front of (about 15 seconds):**
+
+> Two MCP servers. One I wrote, a small notes server, so I control it completely. The other is the official Filesystem server from the MCP project, so the gateway is tested against code I didn't write. Together they give me read, write, and destructive tools to write permission rules for.
+
+**The one-line policy story:**
+
+> Agents can read freely, need permission to write, and can't run destructive tools without explicit approval, and the gateway enforces that even if a server mislabels its own tools.
+
+---
+
+## 2. What exists today
+
+```
+Your Mac
+  │
+  ├─ 127.0.0.1:8001 ──▶ container "notes"          (Python, MCP SDK 2.3.0)
+  │                      uvicorn → Host/Origin check → MCPServer
+  │                      tools: search_notes, add_note, delete_note
+  │                      saves to volume notes-data (/data/notes.json)
+  │
+  └─ 127.0.0.1:8002 ──▶ container "filesystem"     (Node 24)
+                         Supergateway (HTTP → stdio, stateful)
+                         → official Filesystem server 1.0.0, 14 tools
+                         allowed directory: volume exports (/projects/exports)
+```
+
+- Both containers: non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, 256 MB memory cap.
+- Measured at rest: notes about 57 MB of RAM, filesystem about 54 MB. Images: notes 259 MB, filesystem 429 MB.
+- The gateway does not exist yet. The two published ports are for testing with MCP Inspector and will be closed once the gateway is the only way in.
+
+---
+
+## 3. Project setup
+
+### OrbStack instead of Docker Desktop
+- **Why:** lighter VM and less memory on an 8 GB M1 Mac. Docker Desktop was already installed; it was kept but quit, so the two VMs don't compete.
+- **Cost:** one more tool to explain; the `docker` command still comes from Docker Desktop's CLI, which works fine against OrbStack's engine.
+
+### uv, Python 3.12, one lockfile for the whole repo
+- **Why:** `uv.lock` records the exact version of every package, so every machine and every image installs the same thing. One lockfile keeps all Python services on the same versions.
+- **Cost:** each Python image installs the whole repo's dependencies, so the notes image also carries FastAPI, which it doesn't use.
+
+### MCP SDK pinned to `mcp==2.3.0`
+- **Why:** the plan's rule is "pin the SDK, upgrade on purpose". MCP is moving fast, and an unplanned upgrade can change behavior under you.
+- **Interview detail:** in 2.x, `FastMCP` was renamed `MCPServer`, and fields went to snake_case (`input_schema`, `is_error`). Most tutorials online are for 1.x, so I read the installed SDK's source instead of guessing.
+
+---
+
+## 4. Notes server
+
+`servers/notes/server.py`, written for this project.
+
+### Tools are `async def`
+- **Why:** the SDK runs sync tools in a thread pool. Two `add_note` calls could then interleave and hand out the same id, or overwrite each other's save. Async tools all run on one event loop thread, and none of them awaits in the middle of an update, so each update is atomic without a lock.
+- **Cost:** any slow blocking work inside a tool (like the file save) briefly blocks the loop. Fine at this size.
+
+### Limits in the type signature
+`text: Annotated[str, Field(min_length=1, max_length=2000)]`, `limit: Field(ge=1, le=50)`
+- **Why:** the limits appear in the tool's input schema, so clients can see them, and the SDK rejects bad input before my code runs. Tool arguments are untrusted input; without a maximum, anyone could fill the server's memory.
+- **Also:** a `.strip()` check, because `"   "` passes `min_length=1`.
+
+### `ToolError` for expected failures
+- **Why:** the SDK hides the message of any unexpected exception ("Error executing tool add_note") so internals don't leak. `ToolError` means "I expected this", so the caller sees the reason and the server logs it without a traceback.
+- **Found by testing:** my first version used `ValueError`, and the test showed the message was being hidden.
+
+### `delete_note`, and ids from a counter
+- **Why delete:** the policy work needs a destructive tool on a server I control.
+- **The bug it would have caused:** ids were `len(notes) + 1`. Add 1, 2, 3, delete 2, and the next id is `len + 1 = 3`, which is still in use. A counter (`itertools.count`) only goes up, like a database `SERIAL`, and restarts from the highest saved id.
+- **Notes are a `dict[int, Note]`:** delete by id is a direct lookup, and dicts keep insertion order, so "newest first" search still works.
+
+### Deleting a missing id is an error
+- **Why:** reporting success would hide the agent's mistake, and the audit log would record a fake success. An error tells the agent its id was wrong.
+
+### Hint labels on every tool
+| Tool | read-only | destructive | idempotent | open-world |
+|---|---|---|---|---|
+| `search_notes` | yes | | | no |
+| `add_note` | no | no | no | no |
+| `delete_note` | no | yes | yes | no |
+- **Idempotent** means calling it twice has the same effect as once. Deleting the same note twice leaves the same state, so a retry is safe. Adding twice creates two notes, so a retry isn't.
+- **Interview point:** the gateway will use hints as defaults, but must not trust them. A server can lie about its own tools. The gateway's policy always wins.
+
+### Notes saved to a JSON file on their own volume
+- **Options considered:** keep in memory (simplest, lost on restart), JSON file (chosen), SQLite (real database, but more code and I'm already learning PostgreSQL for the gateway).
+- **Atomic save:** write `notes.json.tmp`, `fsync` it to disk, then `os.replace` it over `notes.json`. A rename within one filesystem is atomic, so a crash leaves the old file or the new one, never half a file. The temp file sits in the same folder because a rename is only atomic within one filesystem.
+- **Save first, then change memory.** If the save fails, memory is untouched, so memory and file never disagree. (My first draft changed memory first and rolled back on failure, which put a restored note at the end of the dict and broke "newest first". Saving first needs no rollback.)
+- **A corrupt file stops the server.** Starting empty would overwrite the real notes on the next save. Failing loudly protects the data.
+- **Own volume (`notes-data`):** the Filesystem server can't see it. Each upstream owns its data; the gateway is the only path between them.
+- **Cost:** the whole file is rewritten on every change. Fine for hundreds of notes, not for millions.
+
+### Explicit Host/Origin allow-list
+- **Why:** in Docker the server must listen on `0.0.0.0`. I read the SDK source and found its DNS-rebinding protection only turns on automatically for `127.0.0.1` or `localhost`, so binding to `0.0.0.0` silently turns it off. I turn it back on with an allow-list. Requests with any other `Host` get HTTP 421.
+- **DNS rebinding:** a malicious web page makes your browser send requests to a server on your own machine. Checking the `Host` header stops it.
+- **Coming up:** when the gateway calls `http://notes:8000`, the Host is `notes:8000`, which isn't on the list yet. It has to be added, or the gateway will get 421.
+
+### `/health` endpoint and healthcheck
+- **Why:** "running" only means the process exists; "healthy" means it answers. Compose can make the gateway wait for `service_healthy`. The slim image has no curl, so the check uses Python's standard library instead of adding a tool just for a probe.
+
+---
+
+## 5. Second upstream: the Filesystem server
+
+### Which server
+- **Options considered:**
+  - Everything: the official test server, speaks HTTP natively, but has no real-world story.
+  - Time: tiny, but tests almost nothing.
+  - Memory: has state, but no risky action.
+  - Fetch: reaches the internet, an SSRF risk.
+  - Email to a fake inbox: the best story, but I'd write it myself.
+  - Hosted public servers: no RAM cost, but outside Docker and flaky in CI.
+- **Chosen:** the official Filesystem server, limited to an empty `exports` volume.
+- **Why:** it's code I didn't write; it has clear read, write, and destructive tools; and it pairs with notes ("find my notes about X, save them as x.md").
+
+### Servers don't call each other
+- The agent chains the calls: `notes.search_notes`, then `fs.write_file`. Both go through the gateway, so it can allow the read and block the write for the same agent. That's the demo.
+
+### Adapter in its own container, not a gateway subprocess
+- **Problem:** the Filesystem server only speaks stdio. I confirmed it from the published code: the only transport is `StdioServerTransport`.
+- **Option A (chosen):** an adapter turns stdio into Streamable HTTP, in its own container.
+- **Option B:** the gateway starts it as a child process.
+- **Why A:**
+  - **Isolation:** in B, third-party code would run in the gateway's container, next to the database password. In A, it only sees `exports`.
+  - **One transport:** the gateway reaches every upstream over HTTP.
+- **Cost:** one more third-party component and one more container.
+
+### Supergateway, not mcp-proxy
+- **Why:** Supergateway is Node, the same as the Filesystem server, so the image has one runtime. mcp-proxy is Python, so the image would need Node *and* Python, and it requires `mcp<2`, the old SDK.
+- **Cost:** a dependency I can't read end to end. I pinned the exact version.
+
+### Stateful mode
+- **Why:** I read Supergateway's code. In its default stateless mode it starts a new Filesystem process for every request, adding Node's startup time to every call. Stateful keeps one process per session, and the gateway will hold one long-lived session per upstream.
+
+### No tool filtering or prefixing in the adapter
+- Supergateway can hide tools (`--tools`) and add prefixes (`--toolPrefix`). I don't use either.
+- **Why:** all policy lives in one place, the gateway. If the adapter did part of it, rules would be split across two places. Upstreams just do the work.
+
+### A Docker volume for exports, not a folder in the repo
+- **Why:** the plan says demo upstreams get no access to real files. A volume holds nothing but the server's own output. It also works unchanged on EC2.
+- **Cost:** you can't open the files in Finder. Read them through the server's own tools, or with `docker compose exec`.
+- **Volumes survive `docker compose down`.** Only `down -v` deletes them.
+
+### Pinned with a lockfile, installed with `npm ci --ignore-scripts`
+- Two packages pull in **167 in total**. That's the real amount of third-party code being trusted.
+- **`package-lock.json`** is the Node equivalent of `uv.lock`. `npm ci` installs exactly what it lists and fails if it's out of date.
+- **`--ignore-scripts`** stops packages from running install scripts, a common supply-chain attack route.
+- **Not `npx -y` at startup:** that would download code on every start and could pick up different versions.
+- **The lockfile was generated in a throwaway Node container**, so no `node_modules` landed on the Mac.
+
+### Findings that make the gateway's job concrete
+- **No write size limit** in the Filesystem server, so the gateway will enforce one (for example 100 KB on `write_file`).
+- **Roots:** the Filesystem server replaces its allowed folders with whatever the client sends through the Roots feature. The gateway must never pass an agent's Roots through to an upstream.
+- **No Host check in Supergateway,** unlike the notes server. One more reason the upstream ports will be closed and only the gateway reachable.
+- **Testing result:** seven escape attempts were all refused. They included `/etc/passwd`, `../` traversal, `/tmp`, and the notes volume's path.
+
+---
+
+## 6. Containers and security
+
+### Two-stage image for the notes server
+- **Stage 1** uses uv to install the locked dependencies. **Stage 2** copies only the virtual environment and `server.py` into a clean slim image.
+- **Why:** no build tools in the runtime image. `uv sync --locked` fails the build if the lockfile is out of date.
+
+### Exec-form `CMD` / `ENTRYPOINT`
+- **Why:** the program is PID 1 and gets the stop signal directly, so `docker stop` shuts it down cleanly. With the shell form, the shell would get the signal and Docker would kill the program after 10 seconds.
+- The Filesystem image keeps its fixed arguments in `ENTRYPOINT` and the log level in `CMD`. Docker appends `CMD` to `ENTRYPOINT`, so compose can change the log level without a shell wrapper.
+
+### Lockdown for every upstream container
+| Setting | What it does | Why |
+|---|---|---|
+| Non-root user | The process runs as `app` or `node` | A bug in the server doesn't get root inside the container |
+| Code owned by root | The runtime user can run the code but not change it | A compromised process can't rewrite itself |
+| `read_only: true` | Only the data volume and `/tmp` are writable | Even if a path check fails, there's nowhere else to write |
+| `tmpfs: /tmp` | A small in-memory `/tmp` | Some libraries expect a writable temp folder |
+| `cap_drop: [ALL]` | No special kernel powers | A file and HTTP server needs none |
+| `no-new-privileges` | Can't gain privileges later | Blocks escalation through setuid programs |
+| `mem_limit: 256m` | Memory cap | Protects the 8 GB Mac; one runaway container can't take it down |
+| Ports on `127.0.0.1` only | Not reachable from the network | A bare `8001:8000` would expose it to the whole Wi-Fi |
+
+- **Verified:** writes to `/app` are refused, `CapEff` is all zeros, and the Filesystem container has no `/data` at all.
+- **Interview line:** "Two layers. The server's own checks, and a container that gives it nowhere to go if those checks fail."
+
+### Supergateway logs off by default
+- **Found during Inspector testing:** at its default `info` level, Supergateway logs every request and response body, so a file an agent writes ends up in the container logs, even after the file is deleted. There is no errors-only level.
+- **Options:**
+  - Logs off: private, but hides errors too.
+  - Logs on: easy debugging, but contents leak.
+  - **Off by default, with a debug switch (chosen):** `FS_LOG_LEVEL=info docker compose up -d filesystem`.
+- **Why:** logs are a data store too. The only record of tool traffic should be the gateway's audit log, where I control redaction.
+- **Cost:** errors are hidden until the switch is turned on. Debug logs stay until the container is recreated.
+
+### Healthchecks
+- Notes uses Python's `urllib` against `/health`. Filesystem uses Node's built-in `fetch` against Supergateway's `/healthz`.
+- **Supergateway's `--healthCheck gateway`**, not `server`, because `server` starts an extra Filesystem process every 10 seconds just to test it. The gateway's own error handling for upstreams will catch a broken server better.
+
+---
+
+## 7. Stories worth telling
+
+Short, true stories that show how you work. Each one is a problem found by reading source or testing, not by luck.
+
+1. **The silent security downgrade.** Binding to `0.0.0.0` for Docker turned off the SDK's DNS-rebinding protection without any warning. I found it by reading the SDK source, turned it back on explicitly, and tested that a bad `Host` gets 421.
+2. **The id bug before it shipped.** `len + 1` ids hand out duplicate ids as soon as deletes exist. I switched to a counter before adding `delete_note`.
+3. **Undo isn't free.** My rollback-on-failed-save put restored notes out of order. Saving first and changing memory second removed the need to undo anything.
+4. **Read the code, not the README.** The adapter's default stateless mode starts a new process per request. That wasn't obvious from the docs, and it would have added startup time to every call.
+5. **Logs leak.** Testing in Inspector showed Supergateway writing full file contents into logs. Logs are now off by default, with an explicit debug switch.
+6. **Know what you're actually testing.** Inspector was quietly launching its own Filesystem server on the Mac over stdio. The `/private/tmp` in its answer gave it away, since that path only exists on macOS. Checking the container logs confirmed the requests never reached the container.
+7. **Hidden error messages.** A `ValueError` from a tool reached the caller as a generic message. The SDK withholds unexpected exception text on purpose; `ToolError` is the right type for expected failures.
+
+---
+
+## 8. Likely interview questions
+
+**Why not let the upstream servers enforce permissions themselves?**
+Because then every server needs its own auth, rules, and logging, and they'd all differ. The gateway puts policy in one place, and works with servers you can't change, like the Filesystem server.
+
+**What if a server lies in its hint labels?**
+The gateway treats hints as defaults only. Its own policy, stored in PostgreSQL, always wins. An unlabeled or mislabeled tool can be overridden per tool.
+
+**Why is the notes server async but the file save blocking?**
+The save must not interleave with another save. Running it in a worker thread would allow two saves at once. At this size, the brief block is cheaper than a lock.
+
+**What happens if the notes container crashes mid-save?**
+The temp file may be half-written, but `notes.json` is either the old version or the new one, because the rename is atomic. On restart the server loads whichever is there, and the next save overwrites the leftover temp file.
+
+**How do you know the Filesystem server can't touch your Mac?**
+Its container only has the `exports` volume mounted. There's no bind mount to the Mac. I tested seven escape attempts and all were refused, and even if its path check had a bug, the container's filesystem is read-only.
+
+**Why two containers instead of one?**
+Isolation and independence. Each upstream has its own data, memory cap, and failure domain. And it's how the gateway will meet real upstreams: as separate services over the network.
+
+**Why does `docker compose down` keep your data?**
+`down` removes containers and networks, not named volumes. `down -v` removes volumes too.
+
+**What would you change for production?**
+- Close the upstream ports, so only the gateway is reachable.
+- Pin base images by digest, not just tag.
+- Put the notes data in PostgreSQL.
+- Ship logs centrally with redaction.
+- Give the adapter an API key (`--apiKey`), so only the gateway can call it.
+
+---
+
+## 9. Terms to know
+
+| Term | Meaning |
+|---|---|
+| **MCP** | Model Context Protocol: the standard way AI agents discover and call tools on a server |
+| **stdio transport** | Client and server talk over a pipe: the client starts the server as a child process |
+| **Streamable HTTP** | MCP over HTTP, so a server is a network service at a URL like `/mcp` |
+| **Upstream** | A server the gateway forwards calls to |
+| **Tool annotations / hints** | Labels a server puts on a tool: `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` |
+| **Idempotent** | Calling it twice has the same effect as once, so retries are safe |
+| **Roots** | An MCP feature where the client tells the server which folders it may use |
+| **DNS rebinding** | A web page tricking your browser into sending requests to a server on your own machine |
+| **Atomic rename** | Replacing a file in one step that either fully happens or doesn't (`os.replace`) |
+| **Named volume** | Storage managed by Docker that outlives containers |
+| **Linux capabilities** | Fine-grained root powers (binding low ports, changing file owners). Containers get some by default; we drop all |
+| **Lockfile** | Exact versions of every dependency (`uv.lock`, `package-lock.json`) for reproducible installs |
+| **Supply-chain attack** | Malicious code arriving through a dependency, often via install scripts |
+
+---
+
+## 10. Still to decide
+
+Coming up in week 1. Each will be added here once decided.
+
+- How the gateway connects to upstreams: one long-lived session each, and what to do when one is down.
+- Tool name prefixes (`notes.*`, `fs.*`) and how the merged tool list is built.
+- Allowing the gateway's `Host` on the notes server (`notes:*`).
+- Never forwarding an agent's Roots to an upstream.
+- The PostgreSQL schema and migration tool.
+- Closing the upstream ports once the gateway is the only way in.
