@@ -130,6 +130,39 @@ services:
       - no-new-privileges:true
     mem_limit: 128m
 
+  # Admin commands for people, never started by "up":
+  #   docker compose run --rm admin create-key research-bot
+  # Uses the builder login, the only one allowed to change agents and keys.
+  admin:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    profiles: ["tools"]
+    entrypoint: ["python", "-m", "gateway.admin"]
+    command: ["--help"]
+    environment:
+      PGHOST: postgres
+      PGDATABASE: gateway
+      PGUSER: migrator
+      PGPASSWORD: ${MIGRATOR_DB_PASSWORD:?set MIGRATOR_DB_PASSWORD in .env}
+      PGSSLMODE: disable
+      # Recorded in the events table as the person who made each change.
+      ADMIN_ACTOR: ${ADMIN_ACTOR:-${USER:-admin}}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    # The gateway image's healthcheck is for the server; a one-off command has none.
+    healthcheck:
+      disable: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+
 volumes:
   notes-data:
   exports:

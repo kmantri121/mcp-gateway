@@ -10,12 +10,16 @@ import os
 import secrets
 import subprocess
 import time
+import urllib.error
 import urllib.request
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import anyio
+import httpx2
 import pytest
 from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
 
 pytestmark = [pytest.mark.system, pytest.mark.anyio]
 
@@ -28,7 +32,9 @@ ENV = {
     "GATEWAY_PORT": str(PORT),
     "MIGRATOR_DB_PASSWORD": secrets.token_urlsafe(24),
     "GATEWAY_DB_PASSWORD": secrets.token_urlsafe(24),
+    "ADMIN_ACTOR": "system-test",
 }
+KEY = ""  # the test agent's API key, created once the stack is up
 
 
 def compose(*args, check=True, env=None):
@@ -67,6 +73,37 @@ def migrations_finished():
     return state["State"] == "exited"
 
 
+def admin(*args):
+    """Run an admin command, as a person would."""
+    return compose("run", "--rm", "--no-deps", "admin", *args, check=False)
+
+
+def new_key(agent):
+    out = admin("create-key", agent)
+    assert out.returncode == 0, out.stderr
+    return next(word for word in out.stdout.split() if word.startswith("gw_") and len(word) == 46)
+
+
+def status_with_key(key):
+    """HTTP status of a bare POST to /mcp with this key: 401 if refused, something else if let in."""
+    request = urllib.request.Request(URL, data=b"{}", method="POST",
+                                     headers={"Authorization": f"Bearer {key}"} if key else {})
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+
+
+@asynccontextmanager
+async def gateway(key=None):
+    """An MCP client connected through the gateway, with an API key."""
+    headers = {"Authorization": f"Bearer {key or KEY}"}
+    async with httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(30, read=300)) as http:
+        async with Client(streamable_http_client(URL, http_client=http)) as gw:
+            yield gw
+
+
 def container_healthy(service):
     return compose("ps", service, "--format", "{{.Health}}").stdout.strip() == "healthy"
 
@@ -78,6 +115,11 @@ def stack():
         compose("up", "-d", "--build")
         wait_for(all_up, "the gateway to connect to both upstreams", timeout=180)
         wait_for(migrations_finished, "migrations to finish")
+        global KEY
+        assert admin("create-agent", "test-runner", "--owner", "tests").returncode == 0
+        KEY = new_key("test-runner")
+        # A new key is picked up on the gateway's next refresh, within 30 seconds.
+        wait_for(lambda: status_with_key(KEY) != 401, "the test key to be accepted", timeout=45)
         yield
     finally:
         compose("down", "-v", "--remove-orphans", check=False)
@@ -111,10 +153,54 @@ def test_only_the_gateway_has_a_published_port():
     assert published == {"gateway": True, "notes": False, "filesystem": False, "postgres": False}
 
 
+# --- API keys -----------------------------------------------------------------------------
+
+def test_no_key_or_a_wrong_key_gets_401_and_health_stays_open():
+    assert status_with_key(None) == 401
+    assert status_with_key("gw_" + "x" * 43) == 401
+    assert status_with_key(KEY[:-1]) == 401
+    assert health() == {"notes": "up", "fs": "up"}  # no key needed
+
+
+async def test_revoking_a_key_or_disabling_its_agent_shuts_it_out():
+    assert admin("create-agent", "revoke-bot", "--owner", "tests").returncode == 0
+    first, second = new_key("revoke-bot"), new_key("revoke-bot")
+    wait_for(lambda: status_with_key(first) != 401 and status_with_key(second) != 401,
+             "the new keys to be accepted", timeout=45)
+    async with gateway(first) as gw:
+        assert not (await gw.call_tool("notes__search_notes", {"query": "x"})).is_error
+
+    revoked = admin("revoke-key", first[:8])
+    assert revoked.returncode == 0, revoked.stderr
+    wait_for(lambda: status_with_key(first) == 401, "the revoked key to be refused", timeout=45)
+    assert status_with_key(second) != 401  # the agent's other key still works
+
+    sql("update agents set disabled_at = now() where name = 'revoke-bot'")
+    wait_for(lambda: status_with_key(second) == 401, "the disabled agent's key to be refused", timeout=45)
+
+
+def test_admin_commands_record_who_did_what_and_never_show_a_key_again():
+    key = new_key("test-runner")
+    listing = admin("list-keys").stdout
+    assert key[:8] in listing and key not in listing and key[8:] not in listing
+    events = sql("select actor, action, subject_name from events where action like 'api_key%' or action = 'agent_created'").stdout
+    assert f"system-test|api_key_created|{key[:8]}" in events
+    assert "system-test|agent_created|test-runner" in events
+    stored = sql("select encode(key_hash, 'hex') from api_keys where key_prefix = '%s'" % key[:8]).stdout
+    assert key not in stored and len(stored.strip()) == 64  # a SHA-256 hash, not the key
+
+
+def test_admin_commands_refuse_mistakes():
+    duplicate = admin("create-agent", "test-runner", "--owner", "tests")
+    assert duplicate.returncode == 1 and "already exists" in duplicate.stderr
+    assert "No agent" in admin("create-key", "nobody-here").stderr
+    assert "No active key" in admin("revoke-key", "gw_nope0").stderr
+
+
 # --- the gateway on a healthy stack --------------------------------------------------------
 
 async def test_lists_all_17_tools_with_prefixes():
-    async with Client(URL) as gw:
+    async with gateway() as gw:
         names = [t.name for t in (await gw.list_tools()).tools]
     assert sorted(n for n in names if n.startswith("notes__")) == ["notes__add_note", "notes__delete_note", "notes__search_notes"]
     assert len([n for n in names if n.startswith("fs__")]) == 14
@@ -122,7 +208,7 @@ async def test_lists_all_17_tools_with_prefixes():
 
 
 async def test_notes_round_trip_and_survive_an_upstream_restart():
-    async with Client(URL) as gw:
+    async with gateway() as gw:
         added = await gw.call_tool("notes__add_note", {"text": "regression marker 7731"})
         assert not added.is_error
         compose("restart", "notes")
@@ -133,7 +219,7 @@ async def test_notes_round_trip_and_survive_an_upstream_restart():
 
 
 async def test_filesystem_stays_inside_exports():
-    async with Client(URL) as gw:
+    async with gateway() as gw:
         wrote = await gw.call_tool("fs__write_file", {"path": "/projects/exports/t.md", "content": "hello"})
         read = await gw.call_tool("fs__read_text_file", {"path": "/projects/exports/t.md"})
         assert not wrote.is_error and text(read) == "hello"
@@ -143,14 +229,14 @@ async def test_filesystem_stays_inside_exports():
 
 
 async def test_unknown_tools_are_refused():
-    async with Client(URL) as gw:
+    async with gateway() as gw:
         for name in ["nope__thing", "notes__no_such_tool", "search_notes"]:
             with pytest.raises(Exception, match="Unknown tool"):
                 await gw.call_tool(name, {})
 
 
 async def test_50_concurrent_calls():
-    async with Client(URL) as gw:
+    async with gateway() as gw:
         results = []
 
         async def call(tool, args):
@@ -167,7 +253,7 @@ def test_supergateway_logs_no_file_contents():
     secret = "do-not-log-" + secrets.token_hex(4)
 
     async def write():
-        async with Client(URL) as gw:
+        async with gateway() as gw:
             await gw.call_tool("fs__write_file", {"path": "/projects/exports/secret.md", "content": secret})
 
     anyio.run(write)
@@ -177,7 +263,7 @@ def test_supergateway_logs_no_file_contents():
 # --- failures -----------------------------------------------------------------------------
 
 async def test_a_filesystem_restart_is_invisible_to_agents():
-    async with Client(URL) as gw:
+    async with gateway() as gw:
         assert not (await gw.call_tool("fs__list_allowed_directories", {})).is_error
         compose("restart", "filesystem")
         wait_for(lambda: container_healthy("filesystem"), "the filesystem container to be ready")
@@ -188,7 +274,7 @@ async def test_a_filesystem_restart_is_invisible_to_agents():
 
 
 async def test_a_stopped_upstream_is_noticed_hidden_then_recovers():
-    async with Client(URL) as gw:
+    async with gateway() as gw:
         compose("stop", "notes")
         try:
             # No agent call needed: the 10-second ping notices on its own.
@@ -207,7 +293,7 @@ async def test_a_stopped_upstream_is_noticed_hidden_then_recovers():
 
 
 async def test_a_frozen_upstream_never_hangs_an_agent():
-    async with Client(URL) as gw:
+    async with gateway() as gw:
         compose("pause", "filesystem")
         try:
             started = time.monotonic()
@@ -228,7 +314,7 @@ async def test_upstreams_come_from_the_database_and_change_without_a_restart():
     try:
         # The gateway rereads the table every 30 seconds.
         wait_for(lambda: "fs" not in health(), "fs to be removed after being disabled", timeout=45)
-        async with Client(URL) as gw:
+        async with gateway() as gw:
             names = [t.name for t in (await gw.list_tools()).tools]
             assert names and not any(n.startswith("fs__") for n in names)
             with pytest.raises(Exception, match="Unknown tool"):
@@ -243,7 +329,7 @@ async def test_a_database_outage_does_not_stop_agents_and_loses_no_events():
     before = int(sql(count).stdout)
     compose("stop", "postgres")
     try:
-        async with Client(URL) as gw:
+        async with gateway() as gw:
             # Running on the in-memory copy of the settings.
             assert not (await gw.call_tool("notes__search_notes", {"query": "x"})).is_error
         # Something worth recording happens while the database is down.

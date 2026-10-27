@@ -1,6 +1,6 @@
 """The gateway's PostgreSQL connection: the settings it reads and the log rows it writes.
 
-Settings (for now, the list of upstreams) are kept as a copy in memory and refreshed every
+Settings (the list of upstreams and the active API keys) are kept as a copy in memory and refreshed every
 30 seconds, so a short database outage doesn't stop agents. Log rows go into an in-memory
 queue that a background task writes in batches, in order, so a call never waits on a write.
 
@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 import anyio
 import asyncpg
 
+from gateway.auth import KEY_START, ApiKey, hash_key
 from gateway.upstreams import UpstreamConfig
 
 log = logging.getLogger("gateway.db")
@@ -38,6 +39,15 @@ QUEUE_LIMIT = 10_000
 BATCH_SIZE = 500
 QUERY_TIMEOUT_SECONDS = 5
 BACKOFF_MAX_SECONDS = 30
+
+_SELECT_UPSTREAMS = "SELECT name, url FROM upstreams WHERE disabled_at IS NULL ORDER BY id"
+
+# Only keys that work right now: not revoked, and their agent not disabled.
+_SELECT_KEYS = """
+    SELECT k.id, k.key_hash, k.key_prefix, a.id AS agent_id, a.name AS agent
+    FROM api_keys k JOIN agents a ON a.id = k.agent_id
+    WHERE k.revoked_at IS NULL AND a.disabled_at IS NULL
+"""
 
 _INSERT_EVENT = """
     INSERT INTO events (at, actor, action, subject_type, subject_name, reason)
@@ -116,6 +126,7 @@ class Database:
         self.pool = None
         self.up = False
         self.upstreams: list[UpstreamConfig] = []
+        self.keys: dict[bytes, ApiKey] = {}  # by SHA-256 hash; the keys themselves are never held
         self._loaded_at: float | None = None  # time.monotonic() of the last good refresh
         self.queue = WriteQueue()
 
@@ -130,7 +141,7 @@ class Database:
                 if self.pool is None:
                     self.pool = await self._connect()
                 await self.refresh()
-                log.info("database: connected, %d upstreams", len(self.upstreams))
+                log.info("database: connected, %d upstreams, %d active keys", len(self.upstreams), len(self.keys))
                 return
             except Exception as exc:
                 log.warning("database: not ready (%s), retrying", _describe(exc))
@@ -138,10 +149,15 @@ class Database:
             delay = min(max(delay * 2, 1.0), BACKOFF_MAX_SECONDS)
 
     async def refresh(self) -> None:
-        rows = await self.pool.fetch(
-            "SELECT name, url FROM upstreams WHERE disabled_at IS NULL ORDER BY id"
-        )
-        self.upstreams = [UpstreamConfig(row["name"], row["url"]) for row in rows]
+        # One transaction, so the upstreams and keys are a consistent snapshot.
+        async with self.pool.acquire() as conn, conn.transaction(readonly=True):
+            upstream_rows = await conn.fetch(_SELECT_UPSTREAMS)
+            key_rows = await conn.fetch(_SELECT_KEYS)
+        self.upstreams = [UpstreamConfig(row["name"], row["url"]) for row in upstream_rows]
+        self.keys = {
+            bytes(row["key_hash"]): ApiKey(row["id"], row["key_prefix"], row["agent_id"], row["agent"])
+            for row in key_rows
+        }
         if not self.up and self._loaded_at is not None:
             log.info("database: back up")
         self._loaded_at = time.monotonic()
@@ -188,10 +204,21 @@ class Database:
     def settings_age(self) -> float | None:
         return None if self._loaded_at is None else time.monotonic() - self._loaded_at
 
+    def settings_fresh(self) -> bool:
+        age = self.settings_age()
+        return age is not None and age <= MAX_SETTINGS_AGE_SECONDS
+
+    def authenticate(self, token: str) -> ApiKey | None:
+        """The key's owner if the token is an active key, else None."""
+        if not token.startswith(KEY_START):
+            return None
+        # A dict lookup by hash: the token is never compared character by character, so
+        # response times can't reveal how much of a guess was right.
+        return self.keys.get(hash_key(token))
+
     def refuse_reason(self) -> str | None:
         """Why calls must be refused right now, or None if they may go ahead (fail closed)."""
-        age = self.settings_age()
-        if age is None or age > MAX_SETTINGS_AGE_SECONDS:
+        if not self.settings_fresh():
             return "its settings are more than 5 minutes old"
         if self.queue.full:
             return "its log queue is full"

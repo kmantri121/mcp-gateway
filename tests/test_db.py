@@ -2,6 +2,7 @@
 connection pool, so no Docker or PostgreSQL is needed."""
 
 import time
+from contextlib import asynccontextmanager
 
 import anyio
 import pytest
@@ -9,6 +10,7 @@ from mcp.types import CallToolRequestParams
 
 from gateway import db as db_module
 from gateway import server
+from gateway.auth import hash_key, label, new_key
 from gateway.db import Database, Event, WriteQueue
 from gateway.upstreams import UpstreamConfig
 
@@ -20,13 +22,26 @@ class FakePool:
 
     def __init__(self, upstreams=(("notes", "http://notes:8001/mcp"),)):
         self.upstreams = [{"name": n, "url": u} for n, u in upstreams]
+        self.keys = []  # rows as the gateway's key query returns them
         self.down = False
         self.written = []
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self
+
+    @asynccontextmanager
+    async def transaction(self, readonly=False):
+        yield
 
     async def fetch(self, query):
         if self.down:
             raise ConnectionRefusedError("database down")
-        return list(self.upstreams)
+        return list(self.keys if "api_keys" in query else self.upstreams)
+
+    def add_key(self, key, agent="research-bot"):
+        self.keys.append({"id": len(self.keys) + 1, "key_hash": hash_key(key), "key_prefix": label(key),
+                          "agent_id": 1, "agent": agent})
 
     async def executemany(self, query, rows):
         if self.down:
@@ -164,3 +179,29 @@ async def test_the_gateway_refuses_calls_it_cannot_check(monkeypatch):
     result = await server.call_tool(None, CallToolRequestParams(name="notes__search_notes", arguments={}))
     assert result.is_error and "can't verify access" in result.content[0].text
     assert sent == []
+
+
+# --- API keys -----------------------------------------------------------------------------
+
+async def test_only_active_keys_are_accepted_and_a_revocation_lands_on_refresh():
+    pool = FakePool()
+    key = new_key()
+    pool.add_key(key)
+    d = await started(pool)
+    caller = d.authenticate(key)
+    assert (caller.agent, caller.label) == ("research-bot", key[:8])
+    assert d.authenticate(key + "x") is None
+    assert d.authenticate(new_key()) is None
+    assert d.authenticate("not-a-gateway-key") is None
+
+    pool.keys.clear()  # revoked, or its agent disabled: the query no longer returns it
+    await d.refresh()
+    assert d.authenticate(key) is None
+
+
+async def test_the_copy_holds_hashes_never_keys():
+    pool = FakePool()
+    key = new_key()
+    pool.add_key(key)
+    d = await started(pool)
+    assert key not in repr(d.keys) and key[8:] not in repr(d.keys)

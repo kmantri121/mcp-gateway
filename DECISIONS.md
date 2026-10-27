@@ -2,7 +2,7 @@
 
 Every design decision in this project, why it was made, what it cost, and how to explain it in an interview. Read it top to bottom before an interview; each section stands on its own if you only have five minutes.
 
-Last updated: 27 Oct 2026 (week 2 started: the gateway reads its settings from PostgreSQL).
+Last updated: 28 Oct 2026 (API keys on every request).
 
 ## Contents
 
@@ -18,7 +18,7 @@ Last updated: 27 Oct 2026 (week 2 started: the gateway reads its settings from P
 10. [Gateway: connecting to upstreams](#10-gateway-connecting-to-upstreams)
 11. [Database](#11-database)
 12. [Regression tests](#12-regression-tests)
-13. [Week 2: the gateway uses the database](#13-week-2-the-gateway-uses-the-database)
+13. [Week 2: database and API keys](#13-week-2-database-and-api-keys)
 14. [Still to decide](#14-still-to-decide)
 
 ---
@@ -70,10 +70,11 @@ Your Mac
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
 - All four containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB).
 - The gateway pings both upstreams every 10 seconds.
-- Regression tests: `uv run pytest` (54 fast tests, a few seconds) and `uv run pytest -m system` (23 full-system tests, about 2 minutes, on a throwaway copy of the stack).
+- Regression tests: `uv run pytest` (66 fast tests, a few seconds) and `uv run pytest -m system` (27 full-system tests, about 4.5 minutes, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
 - PostgreSQL uses about 23 MB of its 384 MB cap.
-- Not built yet: API keys, permissions, rate limits, audit writing (week 2).
+- Every request needs an API key (`Authorization: Bearer gw_...`); keys are made with `docker compose run --rm admin`.
+- Not built yet: permissions, rate limits, audit writing (week 2).
 
 ---
 
@@ -311,11 +312,14 @@ The system tests start a throwaway copy of the whole stack and really restart, s
 **How does the gateway know a server is down?**
 It pings every upstream every 10 seconds, with 5 seconds to answer. A failed ping marks it down and hides its tools before any agent hits it. Before the regression tests, it only noticed when an agent's call failed.
 
+**How do agents prove who they are?**
+An API key in the standard `Authorization: Bearer` header on every request. The gateway hashes it and looks the hash up in its in-memory copy of the working keys; anything else gets 401 before MCP even starts. Only hashes are stored, and a key is shown once.
+
 **What happens if the database goes down?**
 Agents keep working for up to 5 minutes. The gateway keeps a copy of its settings in memory, refreshed every 30 seconds, and log rows wait in an in-memory queue that's written once the database is back. Past 5 minutes, or 10,000 waiting rows, it fails closed and refuses calls. At startup there's no copy yet, so it waits for the database.
 
 **What would you change for production?**
-- Add API keys, permissions, rate limits, and the audit log (week 2).
+- Add permissions, rate limits, and the audit log (week 2).
 - Pin base images by digest, not just tag.
 - Put the notes data in PostgreSQL.
 - Ship logs centrally with redaction.
@@ -410,7 +414,7 @@ Approved and built 22 Oct 2026. Covers the connections, the tool names, and how 
 - **The notes server allows Host `notes:*`** through an `ALLOWED_HOSTS` setting, because inside Docker the gateway calls it by that name.
 - **30-second limit per forwarded call,** using the gateway's own timer.
 - **Roots are never offered to upstreams:** the SDK client only advertises Roots when given a Roots handler, and the gateway gives none.
-- **No authentication yet.** Acceptable only because the gateway is reachable from this Mac alone; API keys are week 2.
+- **No authentication until 28 Oct.** Acceptable only while the gateway was reachable from this Mac alone. Every request now needs an API key (section 13).
 - **Startup happens once, not per agent.** The SDK's HTTP manager enters the server's startup hook once (`streamable_http_manager.py`), so that's where the upstream connections open.
 
 ### What the experiments showed before building
@@ -505,9 +509,9 @@ Added 23 Oct 2026, before week 2, so new work can't quietly break what already w
 
 ---
 
-## 13. Week 2: the gateway uses the database
+## 13. Week 2: database and API keys
 
-Decided one question at a time and built 27 Oct. Code: `gateway/db.py`.
+Decided one question at a time. The database connection was built 27 Oct (`gateway/db.py`), API keys 28 Oct (`gateway/auth.py`, `gateway/admin.py`).
 
 ### asyncpg, with a pool of 5 connections
 - **Why asyncpg:** the gateway is async from end to end, and asyncpg is built for that and fast. psycopg 3 also has an async mode, but it's a general-purpose driver.
@@ -534,13 +538,43 @@ Decided one question at a time and built 27 Oct. Code: `gateway/db.py`.
 - **Tested:** disabling fs with one SQL statement removed its tools within 30 seconds, with no restart; re-enabling brought them back.
 - **Interview line:** "Upstreams live in PostgreSQL with the rest of the settings. The gateway refreshes them every 30 seconds, so adding or disabling a server needs no restart."
 
+### API keys: how they're sent
+- **`Authorization: Bearer gw_...`** on every request: the standard header that MCP clients, curl, and Inspector already support. "Bearer" means whoever holds it gets in, like a cinema ticket.
+- **Not in the URL** (`?key=`), because URLs end up in logs, history, and proxies. **Not a custom header** (`X-API-Key`), because every tool would have to be told about it.
+- **401 before any MCP work** for a missing, unknown, or revoked key or a disabled agent, with the same message for each, so a caller learns nothing. The answer carries `WWW-Authenticate: Bearer`, as HTTP expects. Only `/health` is open, because Docker's healthcheck calls it and it shows status, not tools.
+- **Plain ASGI middleware** (`gateway/auth.py`), not Starlette's `BaseHTTPMiddleware`, which is known to interfere with streaming responses; MCP streams.
+- **The call handler knows who's calling:** the check puts the key's agent on the request, and the handler reads it from `ctx.request` (checked in the SDK source). Permissions and the audit log will use it.
+- **Interview line:** "Agents send their key in the standard Authorization: Bearer header. A missing or wrong key gets a 401 before anything else runs, so an unknown caller can't even see the tool list."
+
+### API keys: what they look like
+- **`gw_` plus 32 random bytes** from Python's `secrets` module, written as 43 URL-safe characters (each carries 6 bits: 256 ÷ 6 ≈ 43). 46 characters in all.
+- **`gw_` at the front** so people and secret scanners can recognise a leaked key.
+- **Stored:** only the SHA-256 hash and the first 8 characters, the label (like a card's last 4 digits). The label shows 5 random characters, about 30 of the 256 bits, so the rest is still unguessable. Logs and the admin command name keys by label.
+- **Shown once,** at creation. A lost key is replaced, never recovered.
+- **Interview line:** "Keys are a gw_ prefix plus 32 random bytes. The database keeps only a SHA-256 hash and the first 8 characters, so a key can be identified in logs but never recovered."
+
+### API keys: how they're checked
+- **Against the in-memory copy,** refreshed every 30 seconds with the upstream list, in one read-only transaction so both come from the same moment. Only working keys are loaded: not revoked, and their agent not disabled.
+- **The copy holds hashes, never keys,** so a memory dump doesn't reveal a working key. Lookup is by hash in a dictionary, so response time can't reveal how much of a guess was right.
+- **Cost:** a revoked key keeps working for up to 30 seconds. If the copy is more than 5 minutes old, every request gets 503 (fail closed).
+- **Redis later:** not to store keys (a network trip per request, and a new single point of failure) but as a "refresh now" signal (pub/sub), so every gateway copy drops a revoked key within about a second. Redis arrives with rate limits.
+- **Interview line:** "Keys are checked against an in-memory table of SHA-256 hashes, refreshed every 30 seconds, so authentication never waits on the database. A revoked key works for up to 30 seconds; Redis pub/sub will make that about a second."
+
+### API keys: how they're created
+- **A small admin command,** `docker compose run --rm admin ...` (`gateway/admin.py`): `create-agent`, `create-key`, `revoke-key`, `list-keys`. A Compose service on the gateway's image that only runs when called (`profiles: [tools]`).
+- **Builder login:** the gateway's own login can only read keys, so it can never create one.
+- **Recorded:** each change and its `events` row are written in one transaction, both or neither, with the person's name (`ADMIN_ACTOR`, which Compose fills from your username).
+- **Not plain SQL,** which would mean hashing by hand, keys in terminal history, and nothing recorded. **Not an admin web API yet:** it needs its own admin login, which is a topic of its own; it will reuse these functions.
+- **Labels stay unique among working keys:** on the rare clash, a new key is drawn.
+- **Tested:** a revoked key was refused within 30 seconds while the agent's other key kept working; disabling the agent shut out the other key too; `list-keys` never shows a key; the hash is all that's stored.
+- **Interview line:** "Keys are created with a small admin command that uses a separate database login. It stores only the hash, prints the key once, and records who did it in the events table."
+
 ---
 
 ## 14. Still to decide
 
 Week 2: control. Each will be added here once decided.
 
-- API-key authentication on every request.
 - Permissions: read, write, and destructive defaults, plus the allow/deny rules.
 - Rate limiting with Redis.
 - Writing the audit log, including the hash chain and redaction.

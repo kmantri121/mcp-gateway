@@ -44,7 +44,7 @@ Design questions: Why prefix tool names by server? What should listing tools ret
 ## Week 2: control
 
 - [x] The gateway reads its settings from PostgreSQL (asyncpg, a pool of 5). Upstreams moved out of the TOML file into the database, reread every 30 seconds with no restart. Short database outages are ridden out on an in-memory copy and a write queue; past 5 minutes or 10,000 queued rows it fails closed (27 Oct)
-- [ ] API-key authentication on every request
+- [x] API-key authentication on every request: `Authorization: Bearer gw_...`, checked against an in-memory copy of key hashes (refreshed every 30 seconds); keys created, listed, and revoked with an admin command that records who did it (28 Oct)
 - [ ] Per-agent allow and deny rules for each tool, stored in PostgreSQL and cached in Redis, with the cache cleared whenever a rule changes
 - [ ] Token-bucket rate limiting per agent and per tool in Redis, made atomic with a Lua script so simultaneous calls cannot slip past the limit
 - [ ] An audit row for every call (agent, tool, decision, status, latency), with secrets in arguments redacted and each row storing a hash of the previous row so tampering is detectable

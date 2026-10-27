@@ -8,11 +8,11 @@ Week 1 is complete. The gateway routes agents' calls to both upstream MCP server
 
 | Component | State |
 | --- | --- |
-| Gateway (`gateway/`) | Running in Docker: one merged tool list, routing by prefix, reconnects to upstreams, reads its upstream list from PostgreSQL |
+| Gateway (`gateway/`) | Running in Docker: API key on every request, one merged tool list, routing by prefix, reconnects to upstreams, reads its upstream list from PostgreSQL |
 | Notes MCP server (`servers/notes`) | Running in Docker, notes saved to a volume, reachable only through the gateway |
 | Filesystem MCP server (`servers/filesystem`) | Running in Docker behind Supergateway, limited to an `exports` volume, reachable only through the gateway |
 | PostgreSQL (`db/`) | Running in Docker; the gateway reads its upstream list from it and records upstreams going down and up |
-| Tests (`tests/`) | 54 fast tests and 23 full-system tests, all passing |
+| Tests (`tests/`) | 66 fast tests and 27 full-system tests, all passing |
 
 ## Requirements
 
@@ -38,6 +38,19 @@ This also runs any pending database migrations (the `migrate` service runs them 
 
 Agents connect to the gateway at `http://localhost:8000/mcp` (Streamable HTTP), bound to the Mac's loopback only. It's the only way in: the upstream servers have no published ports.
 
+### API keys
+
+Every request to `/mcp` needs `Authorization: Bearer gw_...`; anything else gets 401. Create an agent and a key with the admin command (it never runs with `up`):
+
+```bash
+docker compose run --rm admin create-agent research-bot --owner karan
+docker compose run --rm admin create-key research-bot   # prints the key once
+docker compose run --rm admin list-keys                 # labels and status, never keys
+docker compose run --rm admin revoke-key gw_Q3v9k       # by the 8-character label
+```
+
+The gateway picks up a new or revoked key within 30 seconds. Only a SHA-256 hash and the first 8 characters of each key are stored, and every admin change is recorded in the `events` table with who made it.
+
 `GET http://localhost:8000/health` shows whether each upstream is connected, for example `{"status": "ok", "upstreams": {"notes": "up", "fs": "up"}, "database": {"status": "up", "settings_age_seconds": 12, "queued_rows": 0}}`.
 
 - `docker compose down` stops everything and keeps saved notes and exported files.
@@ -49,12 +62,13 @@ Agents connect to the gateway at `http://localhost:8000/mcp` (Streamable HTTP), 
 npx @modelcontextprotocol/inspector
 ```
 
-Open the link it prints, set **Transport Type** to **Streamable HTTP** (not STDIO, which starts a separate local server), set the URL to `http://localhost:8000/mcp`, then **Connect** and open **Tools**.
+Open the link it prints, set **Transport Type** to **Streamable HTTP** (not STDIO, which starts a separate local server), set the URL to `http://localhost:8000/mcp`, add the header `Authorization` with the value `Bearer gw_...` (your key), then **Connect** and open **Tools**.
 
 Without the browser:
 
 ```bash
-npx @modelcontextprotocol/inspector --cli http://localhost:8000/mcp --transport http --method tools/list
+npx @modelcontextprotocol/inspector --cli http://localhost:8000/mcp --transport http --method tools/list \
+  --header "Authorization: Bearer gw_..."
 ```
 
 ## Gateway
@@ -128,11 +142,11 @@ docker compose exec postgres psql -U migrator -d gateway
 
 ```bash
 uv run pytest            # fast tests: a few seconds, no Docker
-uv run pytest -m system  # full-system tests: about 2 minutes
+uv run pytest -m system  # full-system tests: about 4.5 minutes
 ```
 
-- **Fast tests** (`tests/test_*.py`) check each piece on its own: the notes server (run in-process with a temporary file), tool naming, routing, the retry, timeout, and health-check rules, adding and removing upstreams while running (with a fake upstream connection), and the database layer's copy, queue, and fail-closed limits (with a fake connection pool).
-- **Full-system tests** (`tests/system/`) start a throwaway copy of the whole stack (Compose project `mcp-gateway-test`, gateway on port 18000, fresh volumes and random passwords), replay real failures (restarts, a stopped server, a frozen server, 50 concurrent calls, escape attempts, database permission attacks, disabling an upstream with SQL, stopping the database), then delete it, even if a test fails. The everyday stack and its data are never touched.
+- **Fast tests** (`tests/test_*.py`) check each piece on its own: the notes server (run in-process with a temporary file), tool naming, routing, the retry, timeout, and health-check rules, adding and removing upstreams while running (with a fake upstream connection), the database layer's copy, queue, and fail-closed limits (with a fake connection pool), and the API-key check and key format.
+- **Full-system tests** (`tests/system/`) start a throwaway copy of the whole stack (Compose project `mcp-gateway-test`, gateway on port 18000, fresh volumes and random passwords), replay real failures (restarts, a stopped server, a frozen server, 50 concurrent calls, escape attempts, database permission attacks, disabling an upstream with SQL, stopping the database, requests without a key, revoking a key, disabling an agent, the admin command), then delete it, even if a test fails. The everyday stack and its data are never touched.
 - pytest is a development-only dependency; the Docker images don't include it.
 
 ## Container hardening
@@ -146,6 +160,8 @@ compose.yaml                         Services for local development
 gateway/server.py                    The gateway's MCP endpoint: merged tool list, routing, /health
 gateway/upstreams.py                 Connections to upstreams: reconnects, retries, timeouts
 gateway/db.py                        PostgreSQL: settings copy, log-row queue, fail-closed limits
+gateway/auth.py                      API keys: the format, and the check in front of /mcp
+gateway/admin.py                     Admin command: create agents and keys, revoke keys, list keys
 gateway/Dockerfile                   Two-stage image, like the notes server's
 servers/notes/server.py              Notes MCP server
 servers/notes/Dockerfile             Two-stage image: uv installs the locked deps, slim runtime runs them

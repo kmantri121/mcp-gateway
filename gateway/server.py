@@ -22,10 +22,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from gateway.auth import RequireApiKey
 from gateway.db import Database
 from gateway.upstreams import Upstreams
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("gateway")
 
 db = Database()
 upstreams = Upstreams(on_change=db.on_upstream_change)
@@ -57,6 +59,9 @@ async def call_tool(ctx, params: CallToolRequestParams) -> CallToolResult:
             type="text", text=f"The gateway can't verify access right now ({reason}). "
                               "The call was not sent. Try again shortly.",
         )])
+    # Set by RequireApiKey before the request reached the MCP app.
+    caller = ctx.request.state.api_key if ctx and ctx.request else None
+    log.info("call %s by %s", params.name, f"{caller.agent} ({caller.label})" if caller else "unknown")
     return await upstreams.call_tool(params.name, params.arguments or {})
 
 
@@ -87,4 +92,5 @@ if __name__ == "__main__":
         ),
         custom_starlette_routes=[Route("/health", health, methods=["GET"])],
     )
-    uvicorn.run(app, host=host, port=8000, log_level="info")
+    # Every request except /health must carry a valid API key.
+    uvicorn.run(RequireApiKey(app, db), host=host, port=8000, log_level="info")
