@@ -1,0 +1,166 @@
+"""The database layer: settings copy, write queue, and the fail-closed limits. Uses a fake
+connection pool, so no Docker or PostgreSQL is needed."""
+
+import time
+
+import anyio
+import pytest
+from mcp.types import CallToolRequestParams
+
+from gateway import db as db_module
+from gateway import server
+from gateway.db import Database, Event, WriteQueue
+from gateway.upstreams import UpstreamConfig
+
+pytestmark = pytest.mark.anyio
+
+
+class FakePool:
+    """Stands in for asyncpg's pool. `down = True` makes every query fail like a lost database."""
+
+    def __init__(self, upstreams=(("notes", "http://notes:8001/mcp"),)):
+        self.upstreams = [{"name": n, "url": u} for n, u in upstreams]
+        self.down = False
+        self.written = []
+
+    async def fetch(self, query):
+        if self.down:
+            raise ConnectionRefusedError("database down")
+        return list(self.upstreams)
+
+    async def executemany(self, query, rows):
+        if self.down:
+            raise ConnectionRefusedError("database down")
+        self.written.extend(rows)
+
+    async def close(self):
+        pass
+
+
+def database(pool):
+    async def connect():
+        return pool
+    return Database(connect=connect)
+
+
+async def started(pool):
+    d = database(pool)
+    await d.start()
+    return d
+
+
+# --- startup ------------------------------------------------------------------------------
+
+async def test_start_waits_for_the_database():
+    pool, attempts = FakePool(), []
+
+    async def connect():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise ConnectionRefusedError("not up yet")
+        return pool
+
+    d = Database(connect=connect)
+    with anyio.fail_after(3):
+        await d.start()
+    assert len(attempts) == 2
+    assert d.upstreams == [UpstreamConfig("notes", "http://notes:8001/mcp")]
+    assert d.refuse_reason() is None
+
+
+async def test_nothing_is_allowed_before_the_first_copy():
+    assert database(FakePool()).refuse_reason() == "its settings are more than 5 minutes old"
+
+
+# --- the settings copy during an outage ---------------------------------------------------
+
+async def test_an_outage_keeps_the_last_copy_and_a_recovery_applies_changes(monkeypatch):
+    monkeypatch.setattr(db_module, "REFRESH_SECONDS", 0.01)
+    pool = FakePool()
+    d = await started(pool)
+    applied = []
+
+    pool.down = True
+    with anyio.move_on_after(0.1):
+        await d.refresh_forever(applied.append)
+    assert d.up is False
+    assert d.upstreams == [UpstreamConfig("notes", "http://notes:8001/mcp")]  # last good copy
+    assert d.refuse_reason() is None  # still fresh enough
+    assert applied == []
+
+    pool.down = False
+    pool.upstreams.append({"name": "fs", "url": "http://filesystem:8001/mcp"})
+    with anyio.move_on_after(0.1):
+        await d.refresh_forever(applied.append)
+    assert d.up is True
+    assert [u.name for u in applied[-1]] == ["notes", "fs"]
+
+
+async def test_a_copy_older_than_5_minutes_fails_closed():
+    d = await started(FakePool())
+    d._loaded_at = time.monotonic() - 301
+    assert d.refuse_reason() == "its settings are more than 5 minutes old"
+
+
+# --- the write queue ----------------------------------------------------------------------
+
+def test_the_queue_has_a_limit():
+    q = WriteQueue(limit=2)
+    assert q.put("a") and q.put("b")
+    assert q.full and not q.put("c")
+    assert q.peek(10) == ["a", "b"]  # peeking doesn't remove
+    q.drop(1)
+    assert q.peek(10) == ["b"] and not q.full
+
+
+async def test_a_full_queue_fails_closed():
+    d = await started(FakePool())
+    d.queue.limit = 1
+    d.record(Event("upstream_down", "upstream", "fs"))
+    assert d.refuse_reason() == "its log queue is full"
+
+
+async def test_rows_wait_through_an_outage_and_are_written_once_in_order():
+    pool = FakePool()
+    d = await started(pool)
+    pool.down = True
+    for name in ["a", "b", "c"]:
+        d.record(Event("upstream_down", "upstream", name))
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(d.write_forever)
+        await anyio.sleep(0.05)
+        assert pool.written == [] and len(d.queue) == 3  # nothing lost while down
+        pool.down = False
+        with anyio.fail_after(3):  # the first retry waits 1 second
+            while len(d.queue):
+                await anyio.sleep(0.05)
+        tg.cancel_scope.cancel()
+
+    assert [row[4] for row in pool.written] == ["a", "b", "c"]
+
+
+async def test_upstream_changes_become_events():
+    d = await started(FakePool())
+    d.on_upstream_change("fs", "down", "ConnectError: refused")
+    (event,) = d.queue.peek(10)
+    at, actor, action, subject_type, subject_name, reason = event.row()
+    assert (actor, action, subject_type, subject_name, reason) == (
+        "gateway", "upstream_down", "upstream", "fs", "ConnectError: refused")
+    assert at.tzinfo is not None
+
+
+# --- fail closed at the gateway -----------------------------------------------------------
+
+async def test_the_gateway_refuses_calls_it_cannot_check(monkeypatch):
+    sent = []
+
+    class Spy:
+        async def call_tool(self, name, arguments):
+            sent.append(name)
+
+    monkeypatch.setattr(server, "db", database(FakePool()))  # never started: no copy yet
+    monkeypatch.setattr(server, "upstreams", Spy())
+    result = await server.call_tool(None, CallToolRequestParams(name="notes__search_notes", arguments={}))
+    assert result.is_error and "can't verify access" in result.content[0].text
+    assert sent == []

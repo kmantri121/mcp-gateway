@@ -127,7 +127,7 @@ if __name__ == "__main__":
         "streamable-http",
         # Loopback by default; the container sets HOST=0.0.0.0 so Docker can forward traffic in.
         host=os.environ.get("HOST", "127.0.0.1"),
-        port=8000,
+        port=8001,
         # Binding to 0.0.0.0 turns off the SDK's automatic DNS-rebinding protection,
         # so turn it back on explicitly: reject requests whose Host or Origin isn't expected.
         # ALLOWED_HOSTS adds names like "notes:*", which the gateway uses inside Docker.

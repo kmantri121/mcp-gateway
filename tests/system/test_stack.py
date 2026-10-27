@@ -223,6 +223,45 @@ async def test_a_frozen_upstream_never_hangs_an_agent():
         assert not (await gw.call_tool("fs__list_allowed_directories", {})).is_error
 
 
+async def test_upstreams_come_from_the_database_and_change_without_a_restart():
+    sql("update upstreams set disabled_at = now() where name = 'fs'")
+    try:
+        # The gateway rereads the table every 30 seconds.
+        wait_for(lambda: "fs" not in health(), "fs to be removed after being disabled", timeout=45)
+        async with Client(URL) as gw:
+            names = [t.name for t in (await gw.list_tools()).tools]
+            assert names and not any(n.startswith("fs__") for n in names)
+            with pytest.raises(Exception, match="Unknown tool"):
+                await gw.call_tool("fs__list_allowed_directories", {})
+    finally:
+        sql("update upstreams set disabled_at = null where name = 'fs'")
+    wait_for(all_up, "fs to come back after being re-enabled", timeout=45)
+
+
+async def test_a_database_outage_does_not_stop_agents_and_loses_no_events():
+    count = "select count(*) from events where actor = 'gateway' and action = 'upstream_down' and subject_name = 'notes'"
+    before = int(sql(count).stdout)
+    compose("stop", "postgres")
+    try:
+        async with Client(URL) as gw:
+            # Running on the in-memory copy of the settings.
+            assert not (await gw.call_tool("notes__search_notes", {"query": "x"})).is_error
+        # Something worth recording happens while the database is down.
+        compose("stop", "notes")
+        try:
+            wait_for(lambda: health()["notes"] == "down", "notes to be marked down", timeout=30)
+        finally:
+            compose("start", "notes")
+        wait_for(all_up, "notes to recover")
+        response = json.load(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2))
+        assert response["database"]["queued_rows"] >= 1  # waiting, not lost
+    finally:
+        compose("start", "postgres")
+    wait_for(lambda: container_healthy("postgres"), "postgres to be ready")
+    # Queued rows are written once the database is back (retries back off to 30 seconds).
+    wait_for(lambda: int(sql(count).stdout) > before, "the queued event to be written", timeout=60)
+
+
 def test_the_gateway_starts_with_an_upstream_down():
     compose("stop", "filesystem")
     try:
@@ -236,7 +275,7 @@ def test_the_gateway_starts_with_an_upstream_down():
 # --- database ------------------------------------------------------------------------------
 
 def test_all_migrations_applied_and_rerunning_is_a_no_op():
-    assert sql("select count(*) from schema_migrations").stdout.strip() == "6"
+    assert sql("select count(*) from schema_migrations").stdout.strip() == "7"
     rerun = compose("run", "--rm", "migrate")
     assert "Applying" not in rerun.stdout + rerun.stderr
 
@@ -270,7 +309,10 @@ def test_the_gateway_login_can_read_and_append_but_never_change_the_logs():
 @pytest.mark.parametrize(
     "statement",
     [
+        # Upstream names become tool prefixes, so the database enforces the naming rule.
         "insert into upstreams (name, url) values ('bad__name', 'http://x/mcp')",
+        "insert into upstreams (name, url) values ('Notes', 'http://x/mcp')",
+        "insert into upstreams (name, url) values ('my-server', 'http://x/mcp')",
         "insert into upstreams (name, url) values ('ftp', 'ftp://x')",
         "insert into audit_log (tool_name, decision, result) values ('x', 'denied', 'ok')",
         "insert into api_keys (agent_id, key_hash, key_prefix) values (1, 'short', 'gw_x')",
@@ -286,7 +328,8 @@ def test_the_database_rejects_bad_data(statement):
 
 
 def test_one_all_tools_rule_per_agent_and_upstream():
-    sql("insert into upstreams (name, url) values ('rules', 'http://rules/mcp') on conflict do nothing")
+    # Disabled, so the gateway doesn't try to connect to it.
+    sql("insert into upstreams (name, url, disabled_at) values ('rules', 'http://rules/mcp', now()) on conflict do nothing")
     first = sql("insert into policies (agent_id, upstream_id, effect) select a.id, u.id, 'deny' from agents a, upstreams u where a.name = 'test-bot' and u.name = 'rules'")
     second = sql("insert into policies (agent_id, upstream_id, effect) select a.id, u.id, 'allow' from agents a, upstreams u where a.name = 'test-bot' and u.name = 'rules'")
     assert first.returncode == 0, first.stderr

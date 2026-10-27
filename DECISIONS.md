@@ -2,7 +2,7 @@
 
 Every design decision in this project, why it was made, what it cost, and how to explain it in an interview. Read it top to bottom before an interview; each section stands on its own if you only have five minutes.
 
-Last updated: 23 Oct 2026 (regression tests added; week 1 complete).
+Last updated: 27 Oct 2026 (week 2 started: the gateway reads its settings from PostgreSQL).
 
 ## Contents
 
@@ -18,7 +18,8 @@ Last updated: 23 Oct 2026 (regression tests added; week 1 complete).
 10. [Gateway: connecting to upstreams](#10-gateway-connecting-to-upstreams)
 11. [Database](#11-database)
 12. [Regression tests](#12-regression-tests)
-13. [Still to decide](#13-still-to-decide)
+13. [Week 2: the gateway uses the database](#13-week-2-the-gateway-uses-the-database)
+14. [Still to decide](#14-still-to-decide)
 
 ---
 
@@ -50,25 +51,26 @@ Your Mac
   └─ 127.0.0.1:8000 ──▶ container "gateway"        (Python, MCP SDK 2.3.0, low-level Server)
                          17 tools: notes__* (3) + fs__* (14), routed by prefix
                          │
-                         ├─ http://notes:8000 ──▶ container "notes"
+                         ├─ http://notes:8001 ──▶ container "notes"
                          │    uvicorn → Host check → MCPServer
                          │    search_notes, add_note, delete_note
                          │    saves to volume notes-data
                          │
-                         └─ http://filesystem:8000 ──▶ container "filesystem"   (Node 24)
+                         └─ http://filesystem:8001 ──▶ container "filesystem"   (Node 24)
                               Supergateway (HTTP → stdio, stateful)
                               → official Filesystem server 1.0.0, 14 tools
                               allowed directory: volume exports
 
   container "postgres"   PostgreSQL 18, no published port, volume pgdata
-                         6 tables; the gateway connects to it in week 2
+                         6 tables; the gateway reads its upstream list here
+                         and records upstreams going down and up
   container "migrate"    dbmate: runs pending migrations, then exits
 ```
 
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
 - All four containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB).
 - The gateway pings both upstreams every 10 seconds.
-- Regression tests: `uv run pytest` (55 fast tests, under a second) and `uv run pytest -m system` (19 full-system tests, about 75 seconds, on a throwaway copy of the stack).
+- Regression tests: `uv run pytest` (54 fast tests, a few seconds) and `uv run pytest -m system` (23 full-system tests, about 2 minutes, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
 - PostgreSQL uses about 23 MB of its 384 MB cap.
 - Not built yet: API keys, permissions, rate limits, audit writing (week 2).
@@ -136,7 +138,7 @@ Your Mac
 ### Explicit Host/Origin allow-list
 - **Why:** in Docker the server must listen on `0.0.0.0`. I read the SDK source and found its DNS-rebinding protection only turns on automatically for `127.0.0.1` or `localhost`, so binding to `0.0.0.0` silently turns it off. I turn it back on with an allow-list. Requests with any other `Host` get HTTP 421.
 - **DNS rebinding:** a malicious web page makes your browser send requests to a server on your own machine. Checking the `Host` header stops it.
-- **Coming up:** when the gateway calls `http://notes:8000`, the Host is `notes:8000`, which isn't on the list yet. It has to be added, or the gateway will get 421.
+- **For the gateway:** it calls `http://notes:8001`, so the Host is `notes:8001`. Compose adds `notes:*` to the list through `ALLOWED_HOSTS`; without it the gateway would get 421.
 
 ### `/health` endpoint and healthcheck
 - **Why:** "running" only means the process exists; "healthy" means it answers. Compose can make the gateway wait for `service_healthy`. The slim image has no curl, so the check uses Python's standard library instead of adding a tool just for a probe.
@@ -224,6 +226,12 @@ Your Mac
 - **Verified:** writes to `/app` are refused, `CapEff` is all zeros, and the Filesystem container has no `/data` at all.
 - **Interview line:** "Two layers. The server's own checks, and a container that gives it nowhere to go if those checks fail."
 
+### Internal ports: gateway 8000, upstreams 8001
+- **What:** the gateway listens on 8000, and the notes and Filesystem servers each listen on 8001 inside their own containers. Only the gateway's 8000 is published, on `127.0.0.1`.
+- **Why it works:** every container has its own network, so two containers can use the same port without clashing. Services find each other by name (`notes:8001`, `filesystem:8001`), not by port.
+- **Why this layout:** everything at 8000 was confusing to read. Now 8000 always means "the way in", and 8001 always means "an internal server behind the gateway".
+- **Interview line:** "Each container has its own network, so ports never clash. 8000 is the gateway, the only published port; upstreams listen on 8001 and are reached by service name inside Docker."
+
 ### Supergateway logs off by default
 - **Found during Inspector testing:** at its default `info` level, Supergateway logs every request and response body, so a file an agent writes ends up in the container logs, even after the file is deleted. There is no errors-only level.
 - **Options:**
@@ -302,6 +310,9 @@ The system tests start a throwaway copy of the whole stack and really restart, s
 
 **How does the gateway know a server is down?**
 It pings every upstream every 10 seconds, with 5 seconds to answer. A failed ping marks it down and hides its tools before any agent hits it. Before the regression tests, it only noticed when an agent's call failed.
+
+**What happens if the database goes down?**
+Agents keep working for up to 5 minutes. The gateway keeps a copy of its settings in memory, refreshed every 30 seconds, and log rows wait in an in-memory queue that's written once the database is back. Past 5 minutes, or 10,000 waiting rows, it fails closed and refuses calls. At startup there's no copy yet, so it waits for the database.
 
 **What would you change for production?**
 - Add API keys, permissions, rate limits, and the audit log (week 2).
@@ -393,7 +404,7 @@ Approved and built 22 Oct 2026. Covers the connections, the tool names, and how 
 
 ### How the gateway is set up
 - **Built on the SDK's low-level `Server`, not `MCPServer`.** `MCPServer` turns Python functions into tools; the gateway has no tools of its own, only ones learned from upstreams at runtime, so it hands the SDK a list and a call handler instead.
-- **Upstreams listed in `gateway/upstreams.toml`.** Adding a server is a config change, not code. TOML because Python reads it without a new dependency. A stand-in until the plan's PostgreSQL table.
+- **Upstreams were listed in `gateway/upstreams.toml` until 27 Oct.** TOML because Python reads it without a new dependency. It was a stand-in; the list now lives in the database (section 13).
 - **Its own container,** locked down like the others, on `127.0.0.1:8000`.
 - **The upstreams' ports are closed.** The gateway is the only way in, which matters most for Supergateway, which has no Host check.
 - **The notes server allows Host `notes:*`** through an `ALLOWED_HOSTS` setting, because inside Docker the gateway calls it by that name.
@@ -450,7 +461,7 @@ Decided one question at a time and built 23 Oct 2026. The gateway starts using i
 |---|---|---|
 | `agents` | AI agents allowed to use the gateway | Disabled by stamping a date, never deleted; has an owner |
 | `api_keys` | The agents' keys | Only a SHA-256 hash; first characters kept to tell keys apart; several per agent for rotation |
-| `upstreams` | The MCP servers | Name is the tool prefix; replaces the TOML file in week 2 |
+| `upstreams` | The MCP servers | Name is the tool prefix; the gateway rereads it every 30 seconds (since 27 Oct) |
 | `policies` | Allow/deny per agent, server, and tool (blank: all tools) | Deny beats allow; no rule means safe defaults: read yes, write and delete no |
 | `audit_log` | Every agent request, including denials and failures | Append-only; secrets blanked; large arguments stored as size plus hash; hash-chain columns for week 2 |
 | `events` | Every change, by a person or detected by the gateway | Append-only; who, what, why, before and after |
@@ -494,11 +505,41 @@ Added 23 Oct 2026, before week 2, so new work can't quietly break what already w
 
 ---
 
-## 13. Still to decide
+## 13. Week 2: the gateway uses the database
+
+Decided one question at a time and built 27 Oct. Code: `gateway/db.py`.
+
+### asyncpg, with a pool of 5 connections
+- **Why asyncpg:** the gateway is async from end to end, and asyncpg is built for that and fast. psycopg 3 also has an async mode, but it's a general-purpose driver.
+- **What a pool is:** opening a connection is slow (handshake, password check), so 5 are opened at startup and reused. A request borrows a free one and hands it back. They're identical, like checkout lanes.
+- **Why 5:** queries take about a millisecond, so 5 connections serve thousands a second. Each one is a PostgreSQL process with its own memory, and the server allows 20 in total: 5 per gateway leaves room for a second gateway copy, the migration job, and `psql`.
+- **Login:** the standard `PGHOST`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` variables, which asyncpg reads itself (checked in its source). The password comes from `.env` through Compose and never appears in a URL or in code.
+- **Interview line:** "The gateway is async, so I used asyncpg with a small pool of 5. Requests borrow a ready connection instead of opening one, and the pool stays well under PostgreSQL's connection limit."
+
+### When the database is down: ride it out, then fail closed
+- **Settings are a copy in memory,** refreshed every 30 seconds. If a refresh fails, the gateway keeps the last good copy.
+- **Log rows go into an in-memory queue,** written in batches by a background task, oldest first. A row leaves the queue only after it's written, and a batch is all-or-nothing (asyncpg's `executemany`, checked in its source), so an outage loses nothing and keeps the order the hash chain will need. A call also no longer waits for its log write.
+- **Two limits:** the copy is trusted for at most 5 minutes without a refresh, because a revoked key or disabled upstream isn't seen while the database is down. The queue holds at most 10,000 rows (about 10 MB of the gateway's 256 MB). Past either limit, calls are refused: "The gateway can't verify access right now. The call was not sent."
+- **At startup** there's no copy yet, so the gateway waits for the database. It doesn't start from a snapshot on disk, because a snapshot could be hours old and let a revoked key back in. Compose already starts the gateway only after the migrations finish.
+- **Cost:** rows still in the queue are lost if the gateway itself crashes during a database outage. The next step would be a buffer file on a volume. Also, if a batch is written but the reply is lost, the retry writes it twice; rare, and visible.
+- **Tested:** PostgreSQL stopped in the full system: calls kept working, an upstream going down was queued, and the row reached the database after PostgreSQL came back.
+- **Interview line:** "Settings are cached and refreshed every 30 seconds, and audit rows go through a queue written in batches, so a short database outage doesn't stop agents. Both are capped, at 5 minutes and 10,000 rows, and past either cap the gateway fails closed, because an unchecked or unrecorded tool call is worse than a short outage."
+
+### The upstream list moved into the database
+- **Before:** `gateway/upstreams.toml`, baked into the image. A change meant a rebuild and restart, and nothing recorded it.
+- **Now:** rows in the `upstreams` table. The gateway rereads it every 30 seconds and adjusts without a restart: new names start, removed or disabled ones stop, a changed URL reconnects, and unchanged upstreams keep their connection.
+- **Seeded by a migration** (`20261027000001_add_demo_upstreams.sql`), so a fresh stack starts with notes and fs.
+- **Naming rule** (the name is the tool prefix): enforced by the table's check constraint, which the gateway's login can't change. The old config file's validation and its tests were removed; the database tests cover the same names.
+- **Events:** the gateway records `upstream_down` and `upstream_up` in `events`, once per change, not once per reconnect attempt. Changes people make will be recorded by the admin API, when it exists; until then, changes made with plain SQL aren't recorded.
+- **Tested:** disabling fs with one SQL statement removed its tools within 30 seconds, with no restart; re-enabling brought them back.
+- **Interview line:** "Upstreams live in PostgreSQL with the rest of the settings. The gateway refreshes them every 30 seconds, so adding or disabling a server needs no restart."
+
+---
+
+## 14. Still to decide
 
 Week 2: control. Each will be added here once decided.
 
-- How the gateway talks to PostgreSQL (the Python driver), and moving the upstream list from the TOML file into the database.
 - API-key authentication on every request.
 - Permissions: read, write, and destructive defaults, plus the allow/deny rules.
 - Rate limiting with Redis.

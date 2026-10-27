@@ -8,11 +8,11 @@ Week 1 is complete. The gateway routes agents' calls to both upstream MCP server
 
 | Component | State |
 | --- | --- |
-| Gateway (`gateway/`) | Running in Docker: one merged tool list, routing by prefix, reconnects to upstreams |
+| Gateway (`gateway/`) | Running in Docker: one merged tool list, routing by prefix, reconnects to upstreams, reads its upstream list from PostgreSQL |
 | Notes MCP server (`servers/notes`) | Running in Docker, notes saved to a volume, reachable only through the gateway |
 | Filesystem MCP server (`servers/filesystem`) | Running in Docker behind Supergateway, limited to an `exports` volume, reachable only through the gateway |
-| PostgreSQL (`db/`) | Running in Docker with the schema in place; the gateway starts using it in week 2 |
-| Tests (`tests/`) | 55 fast tests and 19 full-system tests, all passing |
+| PostgreSQL (`db/`) | Running in Docker; the gateway reads its upstream list from it and records upstreams going down and up |
+| Tests (`tests/`) | 54 fast tests and 23 full-system tests, all passing |
 
 ## Requirements
 
@@ -38,7 +38,7 @@ This also runs any pending database migrations (the `migrate` service runs them 
 
 Agents connect to the gateway at `http://localhost:8000/mcp` (Streamable HTTP), bound to the Mac's loopback only. It's the only way in: the upstream servers have no published ports.
 
-`GET http://localhost:8000/health` shows whether each upstream is connected, for example `{"status": "ok", "upstreams": {"notes": "up", "fs": "up"}}`.
+`GET http://localhost:8000/health` shows whether each upstream is connected, for example `{"status": "ok", "upstreams": {"notes": "up", "fs": "up"}, "database": {"status": "up", "settings_age_seconds": 12, "queued_rows": 0}}`.
 
 - `docker compose down` stops everything and keeps saved notes and exported files.
 - `docker compose down -v` also deletes them, and the database (the `notes-data`, `exports`, and `pgdata` volumes).
@@ -61,7 +61,9 @@ npx @modelcontextprotocol/inspector --cli http://localhost:8000/mcp --transport 
 
 - **One tool list.** Every upstream tool appears with its upstream's name as a prefix: `notes__search_notes`, `fs__write_file`. A double underscore, because model APIs allow only `a-z A-Z 0-9 _ -` in tool names. Descriptions, schemas, and hint labels pass through unchanged.
 - **Routing.** A call goes to the upstream named by its prefix, and only for tools that upstream listed. Anything else is refused as an unknown tool.
-- **Upstreams** are listed in `gateway/upstreams.toml`. The table name becomes the prefix.
+- **Upstreams** are rows in the database's `upstreams` table; the name becomes the prefix. The gateway rereads the table every 30 seconds, so adding, changing, or disabling one needs no restart:
+  `docker compose exec postgres psql -U migrator -d gateway -c "update upstreams set disabled_at = now() where name = 'fs'"`
+- **Database outages.** Settings are a copy in memory, and log rows wait in an in-memory queue, so agents keep working through a short outage. After 5 minutes without a refresh, or with 10,000 rows waiting, the gateway fails closed and refuses calls. At startup it waits for the database.
 - **One long-lived connection per upstream,** shared by every agent call, each in its own background task so one failing connection can't affect the rest.
 - **Health check.** The gateway pings each upstream every 10 seconds (5 s to answer), so a dead upstream is noticed before an agent trips over it. The pings also keep the Filesystem server's 30-minute idle session alive.
 - **When an upstream is down** the gateway still starts, hides that upstream's tools, fails its calls at once with a clear message, and reconnects in the background (1 s, 2 s, 4 s ... up to 30 s apart).
@@ -110,7 +112,7 @@ docker compose exec postgres psql -U migrator -d gateway
 | --- | --- |
 | `agents` | The agents allowed to use the gateway. Disabled by stamping a date, never deleted |
 | `api_keys` | A SHA-256 hash of each agent's keys, never the key itself. Several per agent, for rotation |
-| `upstreams` | The MCP servers behind the gateway; the name is the tool prefix. Replaces `gateway/upstreams.toml` in week 2 |
+| `upstreams` | The MCP servers behind the gateway; the name is the tool prefix. The gateway rereads it every 30 seconds |
 | `policies` | Allow or deny per agent, upstream, and tool (blank tool: all of them). Deny beats allow |
 | `audit_log` | One row per agent request, including denials and failures. Large arguments are stored as size plus hash |
 | `events` | Every change, by a person or detected by the gateway (for example an upstream going down) |
@@ -126,11 +128,11 @@ docker compose exec postgres psql -U migrator -d gateway
 
 ```bash
 uv run pytest            # fast tests: a few seconds, no Docker
-uv run pytest -m system  # full-system tests: about 75 seconds
+uv run pytest -m system  # full-system tests: about 2 minutes
 ```
 
-- **Fast tests** (`tests/test_*.py`) check each piece on its own: the notes server (run in-process with a temporary file), the gateway's config, tool naming, routing, and the retry, timeout, and health-check rules (with a fake upstream connection).
-- **Full-system tests** (`tests/system/`) start a throwaway copy of the whole stack (Compose project `mcp-gateway-test`, gateway on port 18000, fresh volumes and random passwords), replay real failures (restarts, a stopped server, a frozen server, 50 concurrent calls, escape attempts, database permission attacks), then delete it, even if a test fails. The everyday stack and its data are never touched.
+- **Fast tests** (`tests/test_*.py`) check each piece on its own: the notes server (run in-process with a temporary file), tool naming, routing, the retry, timeout, and health-check rules, adding and removing upstreams while running (with a fake upstream connection), and the database layer's copy, queue, and fail-closed limits (with a fake connection pool).
+- **Full-system tests** (`tests/system/`) start a throwaway copy of the whole stack (Compose project `mcp-gateway-test`, gateway on port 18000, fresh volumes and random passwords), replay real failures (restarts, a stopped server, a frozen server, 50 concurrent calls, escape attempts, database permission attacks, disabling an upstream with SQL, stopping the database), then delete it, even if a test fails. The everyday stack and its data are never touched.
 - pytest is a development-only dependency; the Docker images don't include it.
 
 ## Container hardening
@@ -143,8 +145,7 @@ All containers run as a non-root user, with a read-only filesystem (only their d
 compose.yaml                         Services for local development
 gateway/server.py                    The gateway's MCP endpoint: merged tool list, routing, /health
 gateway/upstreams.py                 Connections to upstreams: reconnects, retries, timeouts
-gateway/config.py                    Reads gateway/upstreams.toml
-gateway/upstreams.toml               The upstream servers and their prefixes
+gateway/db.py                        PostgreSQL: settings copy, log-row queue, fail-closed limits
 gateway/Dockerfile                   Two-stage image, like the notes server's
 servers/notes/server.py              Notes MCP server
 servers/notes/Dockerfile             Two-stage image: uv installs the locked deps, slim runtime runs them

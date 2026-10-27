@@ -16,7 +16,7 @@ RUN useradd --create-home --uid 10001 app
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 COPY gateway/ ./gateway/
-ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 HOST=0.0.0.0 GATEWAY_CONFIG=/app/gateway/upstreams.toml
+ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 HOST=0.0.0.0
 USER app
 EXPOSE 8000
 # Healthy means the gateway answers; it stays healthy when an upstream is down.

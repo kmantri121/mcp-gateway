@@ -6,8 +6,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import CONNECTION_CLOSED, CallToolResult, TextContent, Tool
 
 from gateway import upstreams
-from gateway.config import UpstreamConfig
-from gateway.upstreams import OutcomeUnknown, Upstream, Upstreams, UpstreamUnavailable, _session_expired
+from gateway.upstreams import OutcomeUnknown, Upstream, UpstreamConfig, Upstreams, UpstreamUnavailable, _session_expired
 
 pytestmark = pytest.mark.anyio
 
@@ -222,3 +221,40 @@ async def test_failures_reach_the_agent_as_readable_tool_errors():
     result = await gw.call_tool("notes__search_notes", {})
     assert result.is_error
     assert "unavailable" in result.content[0].text
+
+
+# --- the upstream list changing while the gateway runs -------------------------------------
+
+def test_apply_adds_removes_and_restarts_on_a_new_url():
+    gw = gateway_with(notes=(FakeClient(), ["search_notes"]), fs=(FakeClient(), ["write_file"]))
+    notes, fs = gw._by_name["notes"], gw._by_name["fs"]
+    gw.apply([
+        UpstreamConfig("notes", "http://notes/mcp"),  # unchanged
+        UpstreamConfig("fs", "http://new-fs/mcp"),  # new URL
+        UpstreamConfig("time", "http://time/mcp"),  # new
+    ])
+    assert gw._by_name["notes"] is notes and notes.client is not None  # kept its connection
+    assert gw._by_name["fs"] is not fs and fs.client is None  # old one stopped
+    assert list(gw._by_name) == ["notes", "fs", "time"]
+    gw.apply([UpstreamConfig("notes", "http://notes/mcp")])  # fs and time disabled
+    assert list(gw._by_name) == ["notes"]
+    assert [t.name for t in gw.list_tools()] == ["notes__search_notes"]
+
+
+async def test_a_stopped_upstream_never_connects():
+    upstream = Upstream(UpstreamConfig("notes", "http://127.0.0.1:9/mcp"))
+    upstream.stop()
+    with anyio.fail_after(1):
+        await upstream.run()  # returns at once
+
+
+async def test_state_changes_are_reported_once_each():
+    seen = []
+    upstream = Upstream(UpstreamConfig("notes", "http://127.0.0.1:9/mcp"), lambda *a: seen.append(a[:2]))
+    with anyio.move_on_after(1.5):  # long enough for two failed connection attempts
+        await upstream.run()
+    assert seen == [("notes", "down")]
+    upstream._report("up", None)
+    upstream._report("up", None)
+    upstream._report("down", "ping failed")
+    assert seen == [("notes", "down"), ("notes", "up"), ("notes", "down")]

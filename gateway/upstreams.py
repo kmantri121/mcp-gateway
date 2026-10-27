@@ -4,17 +4,21 @@ Each upstream gets one long-lived Client, owned by its own background task. That
 pings the upstream every 10 seconds, so a dead upstream is noticed before an agent trips
 over it. If the connection dies, only its task fails: the upstream is marked down and
 reconnects with growing gaps, while calls to it fail fast with a clear error.
+
+The list of upstreams comes from the database and can change while the gateway runs:
+apply() starts new upstreams and stops removed or disabled ones, without a restart.
 """
 
 import logging
 import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 
 import anyio
+import anyio.abc
 from mcp import Client
 from mcp.shared.exceptions import MCPError
 from mcp.types import CONNECTION_CLOSED, INVALID_PARAMS, CallToolResult, TextContent, Tool
-
-from gateway.config import UpstreamConfig
 
 log = logging.getLogger("gateway.upstreams")
 
@@ -26,6 +30,18 @@ HEALTH_CHECK_SECONDS = 10
 PING_TIMEOUT_SECONDS = 5
 RECONNECT_WAIT_SECONDS = 5
 BACKOFF_MAX_SECONDS = 30
+
+
+@dataclass(frozen=True)
+class UpstreamConfig:
+    # The name is also the tool prefix (notes__search_notes). The database's check
+    # constraint keeps it to lowercase letters, digits, and single underscores.
+    name: str
+    url: str
+
+
+# Called with (upstream name, "up" or "down", reason) when an upstream changes state.
+OnChange = Callable[[str, str, str | None], None]
 
 
 class UpstreamUnavailable(Exception):
@@ -51,35 +67,60 @@ def _describe(exc: BaseException) -> str:
 
 
 class Upstream:
-    def __init__(self, config: UpstreamConfig):
+    def __init__(self, config: UpstreamConfig, on_change: OnChange | None = None):
         self.name = config.name
         self.url = config.url
         self.client: Client | None = None
         self.tools: dict[str, Tool] = {}
         self._ready = anyio.Event()  # set while a connection is open
         self._lost = anyio.Event()  # set to make run() drop the current connection
+        self._on_change = on_change
+        self._reported: str | None = None
+        self._scope: anyio.CancelScope | None = None  # cancelled by stop()
+        self._stopped = False
 
     async def run(self) -> None:
-        """Keep a connection open for the life of the gateway."""
-        delay = 0.0
-        while True:
-            try:
-                # No list_roots_callback: the client never offers Roots, so no agent can
-                # change which folders an upstream may use.
-                async with Client(self.url) as client:
-                    tools = (await client.list_tools()).tools
-                    self.tools = {tool.name: tool for tool in tools}
-                    self._lost = anyio.Event()
-                    self.client = client
-                    self._ready.set()
-                    log.info("upstream %s: connected, %d tools", self.name, len(tools))
-                    delay = 0.0
-                    await self._watch(client)
-            except Exception as exc:  # includes the ExceptionGroup a dying connection raises
-                log.warning("upstream %s: down (%s)", self.name, _describe(exc))
-            self._mark_down()
-            await anyio.sleep(delay)
-            delay = min(max(delay * 2, 1.0), BACKOFF_MAX_SECONDS)
+        """Keep a connection open until stop() is called."""
+        if self._stopped:  # stopped before this task got to run
+            return
+        with anyio.CancelScope() as self._scope:
+            delay = 0.0
+            while True:
+                reason = "connection closed"
+                try:
+                    # No list_roots_callback: the client never offers Roots, so no agent can
+                    # change which folders an upstream may use.
+                    async with Client(self.url) as client:
+                        tools = (await client.list_tools()).tools
+                        self.tools = {tool.name: tool for tool in tools}
+                        self._lost = anyio.Event()
+                        self.client = client
+                        self._ready.set()
+                        log.info("upstream %s: connected, %d tools", self.name, len(tools))
+                        self._report("up", None)
+                        delay = 0.0
+                        await self._watch(client)
+                except Exception as exc:  # includes the ExceptionGroup a dying connection raises
+                    reason = _describe(exc)
+                    log.warning("upstream %s: down (%s)", self.name, reason)
+                self._mark_down()
+                self._report("down", reason)
+                await anyio.sleep(delay)
+                delay = min(max(delay * 2, 1.0), BACKOFF_MAX_SECONDS)
+
+    def stop(self) -> None:
+        """Close the connection for good: the upstream was removed or disabled."""
+        self._stopped = True
+        if self._scope:
+            self._scope.cancel()
+        self._mark_down()
+
+    def _report(self, state: str, reason: str | None) -> None:
+        # Only changes, so a server that stays down while reconnecting is reported once.
+        if state != self._reported:
+            self._reported = state
+            if self._on_change:
+                self._on_change(self.name, state, reason)
 
     async def _watch(self, client: Client) -> None:
         """Return when this connection should be replaced: a call dropped it, or a ping failed."""
@@ -148,13 +189,37 @@ class Upstream:
 
 
 class Upstreams:
-    def __init__(self, configs: list[UpstreamConfig]):
-        self._by_name = {config.name: Upstream(config) for config in configs}
+    def __init__(self, configs: Iterable[UpstreamConfig] = (), on_change: OnChange | None = None):
+        self._on_change = on_change
+        self._by_name = {config.name: Upstream(config, on_change) for config in configs}
+        self._tg: anyio.abc.TaskGroup | None = None
 
-    async def run(self) -> None:
+    async def run(self, *, task_status: anyio.abc.TaskStatus = anyio.TASK_STATUS_IGNORED) -> None:
         async with anyio.create_task_group() as tg:
+            self._tg = tg
             for upstream in self._by_name.values():
                 tg.start_soon(upstream.run)
+            task_status.started()
+            await anyio.sleep_forever()  # keeps the group open even with no upstreams
+
+    def apply(self, configs: Iterable[UpstreamConfig]) -> None:
+        """Match the running upstreams to the list from the database.
+
+        New names are started, missing ones (removed or disabled) are stopped, and one
+        whose URL changed is restarted. Unchanged upstreams keep their connection.
+        """
+        wanted = {config.name: config for config in configs}
+        for name, upstream in list(self._by_name.items()):
+            if name not in wanted or wanted[name].url != upstream.url:
+                upstream.stop()
+                del self._by_name[name]
+                log.info("upstream %s: removed", name)
+        for name, config in wanted.items():
+            if name not in self._by_name:
+                upstream = self._by_name[name] = Upstream(config, self._on_change)
+                if self._tg:
+                    self._tg.start_soon(upstream.run)
+                log.info("upstream %s: added (%s)", name, config.url)
 
     def status(self) -> dict[str, str]:
         return {name: "up" if u.client else "down" for name, u in self._by_name.items()}

@@ -7,7 +7,7 @@ services:
     # Notes are saved here so they survive restarts. Only this container mounts it.
     volumes:
       - notes-data:/data
-    # The gateway calls http://notes:8000, so that Host must be allowed (or it gets 421).
+    # The gateway calls http://notes:8001, so that Host must be allowed (or it gets 421).
     environment:
       ALLOWED_HOSTS: "notes:*,localhost:*,127.0.0.1:*"
     # Lockdown: the image is read-only (only /data and /tmp are writable),
@@ -50,11 +50,23 @@ services:
     # system tests run a second, throwaway copy of the stack next to this one.
     ports:
       - "127.0.0.1:${GATEWAY_PORT:-8000}:8000"
-    # Start order only. The gateway doesn't wait for upstreams to be healthy: it starts
-    # anyway and connects to each one as soon as it's up.
+    # Its database login, in the standard variables asyncpg reads, so the password is
+    # never written into a URL. Internal Compose network only, so no TLS.
+    environment:
+      PGHOST: postgres
+      PGDATABASE: gateway
+      PGUSER: gateway
+      PGPASSWORD: ${GATEWAY_DB_PASSWORD:?set GATEWAY_DB_PASSWORD in .env}
+      PGSSLMODE: disable
+    # Waits for the migrations, because its list of upstreams is in the database. For the
+    # upstreams, start order only: it connects to each one as soon as it's up.
     depends_on:
-      - notes
-      - filesystem
+      migrate:
+        condition: service_completed_successfully
+      notes:
+        condition: service_started
+      filesystem:
+        condition: service_started
     read_only: true
     tmpfs:
       - /tmp
