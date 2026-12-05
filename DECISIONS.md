@@ -70,7 +70,7 @@ Your Mac
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
 - All four containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB).
 - The gateway pings both upstreams every 10 seconds.
-- Regression tests: `uv run pytest` (66 fast tests, a few seconds) and `uv run pytest -m system` (27 full-system tests, about 4.5 minutes, on a throwaway copy of the stack).
+- Regression tests: `uv run pytest` (85 fast tests, a few seconds) and `uv run pytest -m system` (29 full-system tests, about 6 minutes, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
 - PostgreSQL uses about 23 MB of its 384 MB cap.
 - Every request needs an API key (`Authorization: Bearer gw_...`); keys are made with `docker compose run --rm admin`.
@@ -494,7 +494,7 @@ Added 23 Oct 2026, before week 2, so new work can't quietly break what already w
 | **Two kinds of tests** | Fast ones catch logic bugs in seconds; full-system ones prove the pieces work together | "Fast unit tests catch logic bugs in seconds; full-stack tests replay real failures like a server crashing mid-call." |
 | **pytest, development-only** | The standard tool; async tests use anyio's plugin, which was already installed | "Test tooling is a dev-only dependency, so it never ships in the production images." |
 | **A throwaway copy of the stack** | Own project name, volumes, random passwords, port 18000; deleted afterwards even on failure | "Integration tests run against an isolated, throwaway copy of the stack, so they're repeatable and never touch real data." |
-| **Fast by default** | `uv run pytest` takes seconds; `-m system` about 75 s | "Unit tests run by default; the slower system tests are one flag away and run before every commit, and in CI." |
+| **Fast by default** | `uv run pytest` takes seconds; `-m system` about 6 minutes | "Unit tests run by default; the slower system tests are one flag away and run before every commit, and in CI." |
 
 - **What the fast tests cover (55):** notes tools, validation, ids, saving and the old file format (the notes server runs in-process with a temp file); config rules; tool naming and routing; and every retry, timeout, and health-check rule, using a fake upstream connection that can be told to fail in specific ways.
 - **What the system tests cover (19):** only the gateway is exposed; all 17 tools; restarts, a stopped server, a frozen server, 50 concurrent calls; escape attempts; Supergateway logging no file contents; migrations; and the gateway's database login being refused every change.
@@ -509,9 +509,9 @@ Added 23 Oct 2026, before week 2, so new work can't quietly break what already w
 
 ---
 
-## 13. Week 2: database and API keys
+## 13. Week 2: database, API keys, and permissions
 
-Decided one question at a time. The database connection was built 27 Oct (`gateway/db.py`), API keys 28 Oct (`gateway/auth.py`, `gateway/admin.py`).
+Decided one question at a time. The database connection was built 27 Oct (`gateway/db.py`), API keys 28 Oct (`gateway/auth.py`, `gateway/admin.py`), permissions 5 Dec (`gateway/permissions.py`).
 
 ### asyncpg, with a pool of 5 connections
 - **Why asyncpg:** the gateway is async from end to end, and asyncpg is built for that and fast. psycopg 3 also has an async mode, but it's a general-purpose driver.
@@ -554,7 +554,7 @@ Decided one question at a time. The database connection was built 27 Oct (`gatew
 - **Not in the URL** (`?key=`), because URLs end up in logs, history, and proxies. **Not a custom header** (`X-API-Key`), because every tool would have to be told about it.
 - **401 before any MCP work** for a missing, unknown, or revoked key or a disabled agent, with the same message for each, so a caller learns nothing. The answer carries `WWW-Authenticate: Bearer`, as HTTP expects. Only `/health` is open, because Docker's healthcheck calls it and it shows status, not tools.
 - **Plain ASGI middleware** (`gateway/auth.py`), not Starlette's `BaseHTTPMiddleware`, which is known to interfere with streaming responses; MCP streams.
-- **The call handler knows who's calling:** the check puts the key's agent on the request, and the handler reads it from `ctx.request` (checked in the SDK source). Permissions and the audit log will use it.
+- **The call handler knows who's calling:** the check puts the key's agent on the request, and the handler reads it from `ctx.request` (checked in the SDK source). Permissions use it, and the audit log will.
 - **Interview line:** "Agents send their key in the standard Authorization: Bearer header. A missing or wrong key gets a 401 before anything else runs, so an unknown caller can't even see the tool list."
 
 ### API keys: what they look like
@@ -580,13 +580,51 @@ Decided one question at a time. The database connection was built 27 Oct (`gatew
 - **Tested:** a revoked key was refused within 30 seconds while the agent's other key kept working; disabling the agent shut out the other key too; `list-keys` never shows a key; the hash is all that's stored.
 - **Interview line:** "Keys are created with a small admin command that uses a separate database login. It stores only the hash, prints the key once, and records who did it in the events table."
 
+### Permissions: where the rules are kept
+- **In the same in-memory copy** as the keys and upstreams, read in the same 30-second transaction, so all three come from the same moment. Every call checks locally: no network trip, and it keeps working through a short database outage.
+- **Not Redis,** although PLAN.md first said so. A Redis cache would add a network hop to every call and a second thing that can fail, for no gain at this size. PLAN's "if behind schedule" list already allowed dropping it.
+- **Cost:** a rule change takes up to 30 seconds, like revoking a key. The planned Redis "refresh now" signal fixes both at once.
+- **Interview line:** "Permissions are checked against an in-memory copy of the rules, refreshed every 30 seconds with the rest of the settings. No network hop per call, and it rides out short database outages. The cost is up to 30 seconds before a change applies; a Redis pub/sub signal can make that near-instant."
+
+### Permissions: the order of the check
+- **1. A deny rule** for this tool, or for every tool on its upstream: denied. Deny beats allow, whichever is more specific.
+- **2. An allow rule** for this tool or for the whole upstream: allowed.
+- **3. No rule:** allowed only if the upstream labels the tool read-only (`readOnlyHint: true`). A tool without the label counts as not read-only, which matches the MCP spec. So writes and destructive tools both need an allow rule.
+- **Why trust the label at all:** it can only open the safe default (reads), and a deny rule overrides it. A server that labels `delete_note` read-only is fixed with one `deny`, without waiting for the server to be fixed.
+- **Not "deny everything until allowed":** safer on paper, but every agent would need a rule for every read tool before doing anything, and deny rules already cover a lying server.
+- **Interview line:** "By default the gateway allows only tools the server labels read-only; anything unlabelled is denied, and a deny rule in Postgres overrides the label. Labels are hints, so they can only open the safe defaults. My database has the final say."
+
+### Permissions: what an agent sees and hears
+- **A filtered tool list:** each agent's `tools/list` shows only the tools it may call, so a model doesn't waste a turn on a tool it will be refused, and doesn't learn what else sits behind the gateway.
+- **And a check on every call,** because an agent can call a name it guessed or remembered from before a rule changed. The filtered list is the menu; the call check is the lock.
+- **A denied call gets "Unknown tool",** the same answer as a tool that doesn't exist, so an agent can't map what's there by trying names. Same idea as one 401 for every bad key. The real reason ("denied by a rule", "not labelled read-only, and no rule allows it") goes to the gateway's log, and will go to the audit log.
+- **Checked right before sending,** with no pause in between, so the upstream's tool list can't change between the check and the call.
+- **A down upstream** has no tool list to check against, so its calls get the usual "unavailable" answer, whatever the rules. Nothing is sent either way.
+- **Interview line:** "The tool list is filtered per agent, but the real enforcement is the check on every call, because a hidden tool can still be called by name. A denied call looks exactly like an unknown tool, so agents can't probe what exists; the reason is logged for the owner."
+
+### Permissions: how rules are changed
+- **Four more admin commands:** `allow`, `deny`, `remove-rule`, `list-rules`. Leaving out the tool name means every tool on that upstream.
+- **One rule per agent, upstream, and tool** (the table's `UNIQUE NULLS NOT DISTINCT`), so `allow` on a denied tool flips it rather than adding a second rule. The current rule is read with `FOR UPDATE`, so two people changing the same rule at once take turns.
+- **Recorded:** each change and its `events` row commit in one transaction, with who did it and the effect before and after (`policy_created`, `policy_changed`, `policy_removed`).
+- **Tool names aren't checked against the upstream,** because the admin command doesn't talk to upstreams (and one may be down). A typo makes a rule that matches nothing; `list-rules` shows it.
+- **Interview line:** "Rules are managed with the same admin command as keys. Each change and its audit event commit in one transaction, so there's always a record of who changed a permission and what it was before."
+
+### Permissions: tested
+- **Fast tests:** the order of the check (deny beats allow both ways, labels, unlabelled tools, rules scoped to one agent and one upstream), the filtered list, a denied call never sent and its reason logged, and rules surviving a database outage.
+- **Full system:** a new agent with no rules saw `notes__search_notes` but not `add_note`, `delete_note`, or `fs__write_file`, and a call to `add_note` got "Unknown tool" and saved nothing. After `allow add_note` and `deny search_notes`, within 30 seconds the list flipped and so did the calls. The gateway's log had both reasons, and `events` had each change with its before and after.
+
+### Found while testing permissions
+- **The admin image was never rebuilt.** It's in the `tools` profile, so `docker compose up --build` skips it. The system tests had been running admin from a stale image without noticing, because the admin code hadn't changed. They now build it explicitly. Day to day the same applies: after changing admin code, run `docker compose build admin`.
+- **OrbStack loses the port forward** when a new gateway container takes the IP address another container has just freed (seen with its Docker 29.4 engine). The startup-with-fs-down test therefore asks the gateway's health from inside its container, and the tests after it use only the database.
+- **The health-check ping is gone from the protocol.** The MCP spec version dated 2026-07-28 removed `ping`, and the notes server answers it with `404 Method not found`. So every 10 seconds the gateway drops a healthy connection and reconnects. It has been happening since week 1 and went unnoticed, because the reconnect takes milliseconds. Still to decide (below).
+
 ---
 
 ## 14. Still to decide
 
 Week 2: control. Each will be added here once decided.
 
-- Permissions: read, write, and destructive defaults, plus the allow/deny rules.
+- What the upstream health check uses now that the protocol has no `ping` (found 5 Dec, above).
 - Rate limiting with Redis.
 - Writing the audit log, including the hash chain and redaction.
 - Crash safety for the audit log: whether a call waits until its audit row is saved before it's forwarded, or rows go to a buffer file on a volume first, so a sudden kill can't lose them.

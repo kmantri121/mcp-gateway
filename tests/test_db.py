@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 
 import anyio
 import pytest
-from mcp.types import CallToolRequestParams
+from mcp.types import CallToolRequestParams, Tool
 
 from gateway import db as db_module
 from gateway import server
@@ -23,6 +23,7 @@ class FakePool:
     def __init__(self, upstreams=(("notes", "http://notes:8001/mcp"),)):
         self.upstreams = [{"name": n, "url": u} for n, u in upstreams]
         self.keys = []  # rows as the gateway's key query returns them
+        self.rules = []  # rows as the gateway's rule query returns them
         self.down = False
         self.written = []
         self.write_seconds = 0.0  # how long each batch write takes
@@ -39,6 +40,8 @@ class FakePool:
     async def fetch(self, query):
         if self.down:
             raise ConnectionRefusedError("database down")
+        if "policies" in query:
+            return list(self.rules)
         return list(self.keys if "api_keys" in query else self.upstreams)
 
     def add_key(self, key, agent="research-bot"):
@@ -264,3 +267,34 @@ async def test_the_copy_holds_hashes_never_keys():
     pool.add_key(key)
     d = await started(pool)
     assert key not in repr(d.keys) and key[8:] not in repr(d.keys)
+
+
+# --- permission rules ---------------------------------------------------------------------
+
+DELETE_NOTE = Tool(name="delete_note", input_schema={"type": "object"})
+
+
+def may_delete(d):
+    return d.permissions.decide(1, "notes", DELETE_NOTE).allowed
+
+
+async def test_rules_are_loaded_and_a_change_lands_on_refresh():
+    pool = FakePool()
+    pool.rules = [{"agent_id": 1, "upstream": "notes", "tool_name": None, "effect": "allow"}]
+    d = await started(pool)
+    assert may_delete(d)
+
+    pool.rules.append({"agent_id": 1, "upstream": "notes", "tool_name": "delete_note", "effect": "deny"})
+    await d.refresh()
+    assert not may_delete(d)
+
+
+async def test_an_outage_keeps_the_last_rules(monkeypatch):
+    monkeypatch.setattr(db_module, "REFRESH_SECONDS", 0.01)
+    pool = FakePool()
+    pool.rules = [{"agent_id": 1, "upstream": "notes", "tool_name": None, "effect": "allow"}]
+    d = await started(pool)
+    pool.down = True
+    with anyio.move_on_after(0.1):
+        await d.refresh_forever(lambda _: None)
+    assert d.up is False and may_delete(d)

@@ -42,6 +42,8 @@ class UpstreamConfig:
 
 # Called with (upstream name, "up" or "down", reason) when an upstream changes state.
 OnChange = Callable[[str, str, str | None], None]
+# Called with (upstream name, the upstream's own Tool): may this caller use it?
+Allowed = Callable[[str, Tool], bool]
 
 
 class UpstreamUnavailable(Exception):
@@ -224,8 +226,9 @@ class Upstreams:
     def status(self) -> dict[str, str]:
         return {name: "up" if u.client else "down" for name, u in self._by_name.items()}
 
-    def list_tools(self) -> list[Tool]:
-        """Every tool from every connected upstream, renamed with its upstream's prefix.
+    def list_tools(self, allowed: Allowed | None = None) -> list[Tool]:
+        """Every tool from every connected upstream that `allowed` lets through, renamed with
+        its upstream's prefix.
 
         Only the name changes; description, schemas, and hint labels pass through as the
         upstream wrote them. A down upstream contributes nothing.
@@ -233,6 +236,8 @@ class Upstreams:
         merged = []
         for upstream in self._by_name.values():
             for tool in list(upstream.tools.values()):
+                if allowed is not None and not allowed(upstream.name, tool):
+                    continue
                 name = f"{upstream.name}{SEPARATOR}{tool.name}"
                 if not _VALID_TOOL_NAME.fullmatch(name):
                     log.warning("upstream %s: skipping tool %r, name not valid for model APIs", upstream.name, name)
@@ -240,14 +245,18 @@ class Upstreams:
                 merged.append(tool.model_copy(update={"name": name}))
         return merged
 
-    async def call_tool(self, name: str, arguments: dict) -> CallToolResult:
+    async def call_tool(self, name: str, arguments: dict, allowed: Allowed | None = None) -> CallToolResult:
         upstream_name, _, tool_name = name.partition(SEPARATOR)
         upstream = self._by_name.get(upstream_name)
         if upstream is None or not tool_name:
             raise MCPError(code=INVALID_PARAMS, message=f"Unknown tool: {name}")
-        if upstream.client is not None and tool_name not in upstream.tools:
-            # Only forward tools the upstream actually listed.
-            raise MCPError(code=INVALID_PARAMS, message=f"Unknown tool: {name}")
+        if upstream.client is not None:
+            # Only forward tools the upstream actually listed. A denied tool gets the same
+            # answer, so an agent can't find out what exists by trying names.
+            # (A down upstream has no tool list to check against; its call is never sent.)
+            tool = upstream.tools.get(tool_name)
+            if tool is None or (allowed is not None and not allowed(upstream.name, tool)):
+                raise MCPError(code=INVALID_PARAMS, message=f"Unknown tool: {name}")
         try:
             return await upstream.call_tool(tool_name, arguments)
         except (UpstreamUnavailable, OutcomeUnknown) as exc:

@@ -1,5 +1,5 @@
 """Full-system tests: start a throwaway copy of the whole Docker stack, replay real failures,
-then delete it. Run with: uv run pytest -m system  (about 3 minutes)
+then delete it. Run with: uv run pytest -m system  (about 6 minutes)
 
 The copy uses its own Compose project name, volumes, passwords, and gateway port, so the
 everyday stack on port 8000 and its data are never touched.
@@ -47,6 +47,16 @@ def compose(*args, check=True, env=None):
 def health():
     with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2) as response:
         return json.load(response)["upstreams"]
+
+
+def health_inside():
+    """Like health(), but asked from inside the gateway's container, not through the Mac's port."""
+    out = compose("exec", "-T", "gateway", "python", "-c",
+                  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).read().decode())",
+                  check=False)
+    if out.returncode != 0:
+        raise OSError(out.stderr)  # not answering yet; wait_for retries
+    return json.loads(out.stdout)["upstreams"]
 
 
 def wait_for(condition, what, timeout=60):
@@ -104,6 +114,18 @@ async def gateway(key=None):
             yield gw
 
 
+async def tool_names(key=None):
+    async with gateway(key) as gw:
+        return {t.name for t in (await gw.list_tools()).tools}
+
+
+async def wait_for_tools(key, condition, what, timeout=45):
+    """Like wait_for, for the tool list an agent sees (rules change on the next refresh)."""
+    with anyio.fail_after(timeout):
+        while not condition(await tool_names(key)):
+            await anyio.sleep(1)
+
+
 def container_healthy(service):
     return compose("ps", service, "--format", "{{.Health}}").stdout.strip() == "healthy"
 
@@ -113,12 +135,17 @@ def stack():
     compose("down", "-v", "--remove-orphans", check=False)  # leftovers from an aborted run
     try:
         compose("up", "-d", "--build")
+        compose("build", "admin")  # not started by `up` (it's in the tools profile), so built here
         wait_for(all_up, "the gateway to connect to both upstreams", timeout=180)
         wait_for(migrations_finished, "migrations to finish")
         global KEY
         assert admin("create-agent", "test-runner", "--owner", "tests").returncode == 0
+        # The tests below use every tool, including writes, so this agent may use them all.
+        assert admin("allow", "test-runner", "notes").returncode == 0
+        assert admin("allow", "test-runner", "fs").returncode == 0
         KEY = new_key("test-runner")
-        # A new key is picked up on the gateway's next refresh, within 30 seconds.
+        # A new key is picked up on the gateway's next refresh, within 30 seconds, in the
+        # same snapshot as the rules above.
         wait_for(lambda: status_with_key(KEY) != 401, "the test key to be accepted", timeout=45)
         yield
     finally:
@@ -195,6 +222,64 @@ def test_admin_commands_refuse_mistakes():
     assert duplicate.returncode == 1 and "already exists" in duplicate.stderr
     assert "No agent" in admin("create-key", "nobody-here").stderr
     assert "No active key" in admin("revoke-key", "gw_nope0").stderr
+    assert "No agent" in admin("allow", "nobody-here", "notes").stderr
+    assert "No upstream" in admin("allow", "test-runner", "nope").stderr
+    assert "No rule" in admin("remove-rule", "test-runner", "notes", "no_such_tool").stderr
+    assert admin("allow", "test-runner", "notes", "").returncode == 2  # an empty tool name
+
+
+# --- permissions --------------------------------------------------------------------------
+
+async def test_an_agent_sees_and_calls_only_what_its_rules_allow():
+    assert admin("create-agent", "rules-demo", "--owner", "tests").returncode == 0
+    key = new_key("rules-demo")
+    wait_for(lambda: status_with_key(key) != 401, "the new key to be accepted", timeout=45)
+
+    # No rules: read-only tools only.
+    names = await tool_names(key)
+    assert "notes__search_notes" in names
+    assert not {"notes__add_note", "notes__delete_note", "fs__write_file"} & names
+    async with gateway(key) as gw:
+        assert not (await gw.call_tool("notes__search_notes", {"query": "x"})).is_error
+        # Refused like a tool that doesn't exist, and never sent.
+        with pytest.raises(Exception, match="Unknown tool: notes__add_note"):
+            await gw.call_tool("notes__add_note", {"text": "should never be saved 5512"})
+
+    # Allow a write tool, and deny a read-only one: the database beats the label.
+    assert admin("allow", "rules-demo", "notes", "add_note").returncode == 0
+    assert admin("deny", "rules-demo", "notes", "search_notes").returncode == 0
+    await wait_for_tools(key, lambda n: "notes__add_note" in n and "notes__search_notes" not in n,
+                         "the new rules to apply")
+    async with gateway(key) as gw:
+        assert not (await gw.call_tool("notes__add_note", {"text": "allowed now 5513"})).is_error
+        with pytest.raises(Exception, match="Unknown tool: notes__search_notes"):
+            await gw.call_tool("notes__search_notes", {"query": "x"})
+
+    # Other agents are unaffected, and nothing the refused call carried was saved.
+    async with gateway() as gw:
+        found = await gw.call_tool("notes__search_notes", {"query": "5512"})
+        assert found.structured_content["result"] == []
+
+    # The real reason is in the gateway's log, for the owner.
+    logs = compose("logs", "gateway").stdout
+    assert "refused notes__add_note for rules-demo" in logs and "no rule allows it" in logs
+    assert "refused notes__search_notes for rules-demo" in logs and "denied by a rule" in logs
+
+
+def test_rule_changes_are_recorded_with_who_and_before_and_after():
+    assert admin("deny", "test-runner", "notes", "delete_note").returncode == 0
+    assert admin("allow", "test-runner", "notes", "delete_note").returncode == 0
+    assert "Already allow" in admin("allow", "test-runner", "notes", "delete_note").stdout
+    assert admin("remove-rule", "test-runner", "notes", "delete_note").returncode == 0
+    events = sql("select actor, action, before, after from events where subject_name = 'test-runner notes delete_note'"
+                 " order by id").stdout.splitlines()
+    assert events == [
+        'system-test|policy_created||{"effect": "deny"}',
+        'system-test|policy_changed|{"effect": "deny"}|{"effect": "allow"}',
+        'system-test|policy_removed|{"effect": "allow"}|',
+    ]
+    listing = admin("list-rules").stdout
+    assert "test-runner" in listing and "delete_note" not in listing
 
 
 # --- the gateway on a healthy stack --------------------------------------------------------
@@ -215,6 +300,7 @@ async def test_notes_round_trip_and_survive_an_upstream_restart():
         wait_for(lambda: container_healthy("notes"), "the notes container to be ready")
         found = await gw.call_tool("notes__search_notes", {"query": "marker 7731"})
     wait_for(all_up, "notes to be up")
+    assert not found.is_error, text(found)
     assert [n["id"] for n in found.structured_content["result"]] == [added.structured_content["id"]]
 
 
@@ -352,10 +438,14 @@ def test_the_gateway_starts_with_an_upstream_down():
     compose("stop", "filesystem")
     try:
         compose("restart", "gateway")
-        wait_for(lambda: health() == {"notes": "up", "fs": "down"}, "the gateway to start with only notes")
+        # Asked from inside: the restarted gateway can take the IP the stopped fs just freed, and
+        # OrbStack's port forward from the Mac then doesn't reach it (seen on Docker 29.4).
+        wait_for(lambda: health_inside() == {"notes": "up", "fs": "down"}, "the gateway to start with only notes")
     finally:
         compose("start", "filesystem")
-    wait_for(all_up, "fs to be picked up")
+    # Still asked from inside: the Mac may not reach this gateway again, so the tests after
+    # this one use only the database, never the gateway's port.
+    wait_for(lambda: health_inside() == {"notes": "up", "fs": "up"}, "fs to be picked up")
 
 
 # --- database ------------------------------------------------------------------------------

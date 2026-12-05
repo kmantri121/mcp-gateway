@@ -4,11 +4,11 @@ A gateway that sits between AI agents and the MCP servers they use, so every too
 
 ## Status
 
-Week 1 is complete. The gateway routes agents' calls to both upstream MCP servers, PostgreSQL holds the schema for week 2, and a regression suite guards all of it. Authentication, permissions, rate limits, and auditing come in week 2.
+Week 1 is complete. The gateway routes agents' calls to both upstream MCP servers, and a regression suite guards all of it. Week 2 so far: settings in PostgreSQL, API keys, and per-agent permissions. Rate limits and auditing are next.
 
 | Component | State |
 | --- | --- |
-| Gateway (`gateway/`) | Running in Docker: API key on every request, one merged tool list, routing by prefix, reconnects to upstreams, reads its upstream list from PostgreSQL |
+| Gateway (`gateway/`) | Running in Docker: API key on every request, per-agent permissions, one merged tool list, routing by prefix, reconnects to upstreams, reads its upstream list from PostgreSQL |
 | Notes MCP server (`servers/notes`) | Running in Docker, notes saved to a volume, reachable only through the gateway |
 | Filesystem MCP server (`servers/filesystem`) | Running in Docker behind Supergateway, limited to an `exports` volume, reachable only through the gateway |
 | PostgreSQL (`db/`) | Running in Docker; the gateway reads its upstream list from it and records upstreams going down and up |
@@ -50,6 +50,20 @@ docker compose run --rm admin revoke-key gw_Q3v9k       # by the 8-character lab
 ```
 
 The gateway picks up a new or revoked key within 30 seconds. Only a SHA-256 hash and the first 8 characters of each key are stored, and every admin change is recorded in the `events` table with who made it.
+
+### Permissions
+
+With no rules, an agent may use only the tools their server labels read-only (`readOnlyHint`). Writes and destructive tools need an allow rule, and a deny rule beats everything, including the label:
+
+```bash
+docker compose run --rm admin allow research-bot notes add_note     # one tool
+docker compose run --rm admin allow research-bot fs                 # every tool on fs
+docker compose run --rm admin deny research-bot notes delete_note
+docker compose run --rm admin remove-rule research-bot notes add_note
+docker compose run --rm admin list-rules
+```
+
+Each agent's tool list shows only what it may call, and a denied call gets the same "Unknown tool" answer as a tool that doesn't exist; the real reason is in the gateway's log. Changes apply within 30 seconds. After changing the admin code, rebuild it with `docker compose build admin` (`up --build` skips it).
 
 `GET http://localhost:8000/health` shows whether each upstream is connected, for example `{"status": "ok", "upstreams": {"notes": "up", "fs": "up"}, "database": {"status": "up", "settings_age_seconds": 12, "queued_rows": 0}}`.
 
@@ -143,11 +157,11 @@ docker compose exec postgres psql -U migrator -d gateway
 
 ```bash
 uv run pytest            # fast tests: a few seconds, no Docker
-uv run pytest -m system  # full-system tests: about 4.5 minutes
+uv run pytest -m system  # full-system tests: about 6 minutes
 ```
 
-- **Fast tests** (`tests/test_*.py`) check each piece on its own: the notes server (run in-process with a temporary file), tool naming, routing, the retry, timeout, and health-check rules, adding and removing upstreams while running (with a fake upstream connection), the database layer's copy, queue, and fail-closed limits (with a fake connection pool), and the API-key check and key format.
-- **Full-system tests** (`tests/system/`) start a throwaway copy of the whole stack (Compose project `mcp-gateway-test`, gateway on port 18000, fresh volumes and random passwords), replay real failures (restarts, a stopped server, a frozen server, 50 concurrent calls, escape attempts, database permission attacks, disabling an upstream with SQL, stopping the database, requests without a key, revoking a key, disabling an agent, the admin command), then delete it, even if a test fails. The everyday stack and its data are never touched.
+- **Fast tests** (`tests/test_*.py`) check each piece on its own: the notes server (run in-process with a temporary file), tool naming, routing, the retry, timeout, and health-check rules, adding and removing upstreams while running (with a fake upstream connection), the database layer's copy, queue, and fail-closed limits (with a fake connection pool), the API-key check and key format, and the permission rules and how the gateway applies them.
+- **Full-system tests** (`tests/system/`) start a throwaway copy of the whole stack (Compose project `mcp-gateway-test`, gateway on port 18000, fresh volumes and random passwords), replay real failures (restarts, a stopped server, a frozen server, 50 concurrent calls, escape attempts, database permission attacks, disabling an upstream with SQL, stopping the database, requests without a key, revoking a key, disabling an agent, permission rules changing while agents are connected, the admin command), then delete it, even if a test fails. The everyday stack and its data are never touched.
 - pytest is a development-only dependency; the Docker images don't include it.
 
 ## Container hardening
@@ -162,7 +176,8 @@ gateway/server.py                    The gateway's MCP endpoint: merged tool lis
 gateway/upstreams.py                 Connections to upstreams: reconnects, retries, timeouts
 gateway/db.py                        PostgreSQL: settings copy, log-row queue, fail-closed limits
 gateway/auth.py                      API keys: the format, and the check in front of /mcp
-gateway/admin.py                     Admin command: create agents and keys, revoke keys, list keys
+gateway/permissions.py               Permission rules: which agent may use which tool
+gateway/admin.py                     Admin command: agents, keys, and permission rules
 gateway/Dockerfile                   Two-stage image, like the notes server's
 servers/notes/server.py              Notes MCP server
 servers/notes/Dockerfile             Two-stage image: uv installs the locked deps, slim runtime runs them

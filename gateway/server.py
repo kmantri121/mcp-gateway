@@ -6,6 +6,8 @@ the tools aren't Python functions here: they're only known at runtime, from the 
 
 The list of upstreams comes from PostgreSQL (see gateway/db.py). At startup the gateway waits
 for the database; after that it rides out short outages on its in-memory copy.
+
+Each agent sees and can call only the tools its permissions allow (gateway/permissions.py).
 """
 
 import logging
@@ -17,14 +19,14 @@ import anyio
 import uvicorn
 from mcp.server.lowlevel import Server
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, TextContent
+from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, TextContent, Tool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from gateway.auth import RequireApiKey
+from gateway.auth import ApiKey, RequireApiKey
 from gateway.db import Database
-from gateway.upstreams import Upstreams
+from gateway.upstreams import SEPARATOR, Upstreams
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("gateway")
@@ -52,8 +54,35 @@ async def lifespan(_: Server) -> AsyncIterator[None]:
     await db.close()
 
 
+def _caller(ctx) -> ApiKey | None:
+    # Set by RequireApiKey before the request reached the MCP app.
+    return ctx.request.state.api_key if ctx and ctx.request else None
+
+
+def _who(caller: ApiKey | None) -> str:
+    return f"{caller.agent} ({caller.label})" if caller else "unknown"
+
+
+def _may_list(caller: ApiKey | None):
+    def allowed(upstream: str, tool: Tool) -> bool:
+        return caller is not None and db.permissions.decide(caller.agent_id, upstream, tool).allowed
+    return allowed
+
+
+def _may_call(caller: ApiKey | None):
+    def allowed(upstream: str, tool: Tool) -> bool:
+        if caller is None:  # can't happen behind RequireApiKey; refuse if it ever does
+            return False
+        decision = db.permissions.decide(caller.agent_id, upstream, tool)
+        if not decision.allowed:
+            # The real reason stays here; the agent only hears "Unknown tool".
+            log.warning("refused %s%s%s for %s: %s", upstream, SEPARATOR, tool.name, _who(caller), decision.reason)
+        return decision.allowed
+    return allowed
+
+
 async def list_tools(ctx, params: PaginatedRequestParams | None) -> ListToolsResult:
-    return ListToolsResult(tools=upstreams.list_tools())
+    return ListToolsResult(tools=upstreams.list_tools(_may_list(_caller(ctx))))
 
 
 async def call_tool(ctx, params: CallToolRequestParams) -> CallToolResult:
@@ -63,10 +92,9 @@ async def call_tool(ctx, params: CallToolRequestParams) -> CallToolResult:
             type="text", text=f"The gateway can't verify access right now ({reason}). "
                               "The call was not sent. Try again shortly.",
         )])
-    # Set by RequireApiKey before the request reached the MCP app.
-    caller = ctx.request.state.api_key if ctx and ctx.request else None
-    log.info("call %s by %s", params.name, f"{caller.agent} ({caller.label})" if caller else "unknown")
-    return await upstreams.call_tool(params.name, params.arguments or {})
+    caller = _caller(ctx)
+    log.info("call %s by %s", params.name, _who(caller))
+    return await upstreams.call_tool(params.name, params.arguments or {}, _may_call(caller))
 
 
 async def health(request: Request) -> JSONResponse:
