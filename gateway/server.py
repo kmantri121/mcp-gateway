@@ -97,7 +97,8 @@ if __name__ == "__main__":
         custom_starlette_routes=[Route("/health", health, methods=["GET"])],
     )
     # Every request except /health must carry a valid API key.
-    # On shutdown, wait at most 3 seconds for open agent connections. With no limit, one
-    # idle agent would use up Docker's 10 seconds and the log queue would never be flushed.
+    # On shutdown, wait at most 3 seconds for agent requests still in progress. With no limit, one
+    # call still in progress (say, to a frozen upstream) would use up Docker's 10 seconds and the
+    # log queue would never be flushed. Idle connections are closed at once and don't count.
     uvicorn.run(RequireApiKey(app, db), host=host, port=8000, log_level="info",
                 timeout_graceful_shutdown=CONNECTIONS_GRACE_SECONDS)

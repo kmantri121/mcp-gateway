@@ -44,7 +44,7 @@ QUEUE_LIMIT = 10_000
 BATCH_SIZE = 500
 QUERY_TIMEOUT_SECONDS = 5
 BACKOFF_MAX_SECONDS = 30
-# Docker stops a container after 10 seconds. The server waits up to 3 for open connections
+# Docker stops a container after 10 seconds. The server waits up to 3 for requests in progress
 # (gateway/server.py), this is the flush's share, and 2 are spare.
 FLUSH_SECONDS = 5
 SHUTDOWN_RETRY_SECONDS = 0.5
