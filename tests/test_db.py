@@ -25,6 +25,8 @@ class FakePool:
         self.keys = []  # rows as the gateway's key query returns them
         self.down = False
         self.written = []
+        self.write_seconds = 0.0  # how long each batch write takes
+        self.writing = anyio.Event()  # set when a batch write starts
 
     @asynccontextmanager
     async def acquire(self):
@@ -46,6 +48,8 @@ class FakePool:
     async def executemany(self, query, rows):
         if self.down:
             raise ConnectionRefusedError("database down")
+        self.writing.set()
+        await anyio.sleep(self.write_seconds)
         self.written.extend(rows)
 
     async def close(self):
@@ -153,6 +157,61 @@ async def test_rows_wait_through_an_outage_and_are_written_once_in_order():
         tg.cancel_scope.cancel()
 
     assert [row[4] for row in pool.written] == ["a", "b", "c"]
+
+
+# --- the flush on shutdown ----------------------------------------------------------------
+
+async def test_shutdown_writes_whats_left():
+    pool = FakePool()
+    d = await started(pool)
+    with anyio.fail_after(1):
+        async with d.writing():
+            for name in ["a", "b", "c"]:
+                d.record(Event("upstream_down", "upstream", name))
+    assert [row[4] for row in pool.written] == ["a", "b", "c"]
+    assert len(d.queue) == 0
+
+
+async def test_shutdown_lets_the_batch_in_progress_finish(monkeypatch):
+    # Cancelling mid-batch would leave us unsure whether it was saved, and a retry could
+    # write it twice. So the writer finishes it, and each row is written exactly once.
+    monkeypatch.setattr(db_module, "BATCH_SIZE", 2)
+    pool = FakePool()
+    pool.write_seconds = 0.2
+    d = await started(pool)
+    with anyio.fail_after(2):
+        async with d.writing():
+            for name in ["a", "b", "c"]:
+                d.record(Event("upstream_down", "upstream", name))
+            await pool.writing.wait()  # shut down while the first batch is being written
+    assert [row[4] for row in pool.written] == ["a", "b", "c"]
+
+
+async def test_shutdown_cuts_a_retry_pause_short(monkeypatch):
+    # The database was down, so the writer is pausing before its next try (1 second, and
+    # up to 30). It's back now: shutdown must not sleep through the flush's time limit.
+    monkeypatch.setattr(db_module, "FLUSH_SECONDS", 0.5)
+    pool = FakePool()
+    d = await started(pool)
+    pool.down = True
+    async with d.writing():
+        d.record(Event("upstream_down", "upstream", "fs"))
+        await anyio.sleep(0.05)  # the first try fails; the writer is now pausing
+        pool.down = False
+    assert [row[4] for row in pool.written] == ["fs"]
+
+
+async def test_shutdown_gives_up_after_the_time_limit(monkeypatch, caplog):
+    monkeypatch.setattr(db_module, "FLUSH_SECONDS", 0.1)
+    pool = FakePool()
+    d = await started(pool)
+    pool.down = True
+    started_at = anyio.current_time()
+    async with d.writing():
+        d.record(Event("upstream_down", "upstream", "fs"))
+    assert anyio.current_time() - started_at < 1  # didn't wait out the retries
+    assert pool.written == [] and len(d.queue) == 1
+    assert "1 log rows not confirmed written" in caplog.text
 
 
 async def test_upstream_changes_become_events():

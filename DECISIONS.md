@@ -2,7 +2,7 @@
 
 Every design decision in this project, why it was made, what it cost, and how to explain it in an interview. Read it top to bottom before an interview; each section stands on its own if you only have five minutes.
 
-Last updated: 28 Oct 2026 (API keys on every request).
+Last updated: 5 Dec 2026 (the log queue is flushed on shutdown).
 
 ## Contents
 
@@ -525,9 +525,20 @@ Decided one question at a time. The database connection was built 27 Oct (`gatew
 - **Log rows go into an in-memory queue,** written in batches by a background task, oldest first. A row leaves the queue only after it's written, and a batch is all-or-nothing (asyncpg's `executemany`, checked in its source), so an outage loses nothing and keeps the order the hash chain will need. A call also no longer waits for its log write.
 - **Two limits:** the copy is trusted for at most 5 minutes without a refresh, because a revoked key or disabled upstream isn't seen while the database is down. The queue holds at most 10,000 rows (about 10 MB of the gateway's 256 MB). Past either limit, calls are refused: "The gateway can't verify access right now. The call was not sent."
 - **At startup** there's no copy yet, so the gateway waits for the database. It doesn't start from a snapshot on disk, because a snapshot could be hours old and let a revoked key back in. Compose already starts the gateway only after the migrations finish.
-- **Cost:** rows still in the queue are lost if the gateway itself crashes during a database outage. The next step would be a buffer file on a volume. Also, if a batch is written but the reply is lost, the retry writes it twice; rare, and visible.
+- **Cost:** rows still in the queue are lost if the gateway is killed suddenly (out of memory, power loss); a normal shutdown flushes them (next section). The next step would be a buffer file on a volume. Also, if a batch is written but the reply is lost, the retry writes it twice; rare, and visible.
 - **Tested:** PostgreSQL stopped in the full system: calls kept working, an upstream going down was queued, and the row reached the database after PostgreSQL came back.
 - **Interview line:** "Settings are cached and refreshed every 30 seconds, and audit rows go through a queue written in batches, so a short database outage doesn't stop agents. Both are capped, at 5 minutes and 10,000 rows, and past either cap the gateway fails closed, because an unchecked or unrecorded tool call is worse than a short outage."
+
+### Shutdown: flush the log queue first
+- **The gap:** on shutdown the writer was cancelled, so rows still in the queue were lost on every normal restart.
+- **The fix:** on shutdown the writer finishes the batch it's on, then writes everything still queued, then the pool closes (`Database.writing()` in `gateway/db.py`). It isn't cancelled mid-batch, because then we couldn't tell whether that batch was saved, and writing it again could duplicate it.
+- **A time budget inside Docker's 10 seconds** (after that, Docker kills the process): up to 3 seconds for open agent connections (`timeout_graceful_shutdown` in uvicorn), up to 5 seconds for the flush, 2 spare. Past 5 seconds (database down), the gateway logs how many rows weren't confirmed written, so a loss is never silent.
+- **Why the 3-second limit matters:** uvicorn runs the shutdown code only after every connection has closed, and by default it waits forever (checked in its source). One idle agent connection would use up all 10 seconds and the flush would never run.
+- **What it can't cover:** a sudden kill (out of memory, power loss, `kill -9`) runs no code, so whatever is queued then is lost. PostgreSQL itself stays consistent: a half-written batch is rolled back, never kept halfway. Today the queue holds only upstream up/down events and is usually empty, so little is at risk; it matters once every call is audited (see Still to decide).
+- **A bug found while planning the Docker test:** after a failed write, the writer pauses before retrying, up to 30 seconds. The shutdown signal only woke a writer waiting for new rows, not one in that pause, so if the database came back and the gateway was then stopped, the writer slept past the 5-second limit and the rows were lost. Fix: shutdown also ends the pause, and during shutdown retries come every half second. A unit test fails without the fix and passes with it.
+- **Tested with the fake database:** rows left in the queue are written on shutdown; a batch in progress finishes and nothing is written twice; a retry pause is cut short; with the database down, shutdown gives up after the limit and logs the count.
+- **Tested in Docker** (a throwaway copy of the stack): (1) PostgreSQL stopped, notes stopped so an `upstream_down` row was queued, PostgreSQL restarted, gateway stopped during the writer's retry pause: the row reached the `events` table and the log said "all log rows written". (2) An agent mid-call to a frozen notes server (`docker pause`): the gateway stopped in 3.6 seconds, uvicorn cancelled the call at 3 seconds, then the flush ran. (3) The same with the cap removed: 7.0 seconds, and only because the health ping happened to notice the frozen server and end the call. With a frozen server the ping can take up to 15 seconds, and a slow but alive server can hold a call for 30, past Docker's 10. An idle connected agent doesn't delay shutdown at all (0.7 seconds): only requests in progress do.
+- **Interview line:** "On shutdown the gateway flushes its audit queue with a 5-second limit, inside Docker's 10-second grace period, after capping the wait for open connections at 3 seconds. Rows it couldn't save are logged, so a loss is never silent. A sudden kill can still lose queued rows, which is why every-call auditing will need a decision about writing before forwarding."
 
 ### The upstream list moved into the database
 - **Before:** `gateway/upstreams.toml`, baked into the image. A change meant a rebuild and restart, and nothing recorded it.
@@ -578,4 +589,5 @@ Week 2: control. Each will be added here once decided.
 - Permissions: read, write, and destructive defaults, plus the allow/deny rules.
 - Rate limiting with Redis.
 - Writing the audit log, including the hash chain and redaction.
+- Crash safety for the audit log: whether a call waits until its audit row is saved before it's forwarded, or rows go to a buffer file on a volume first, so a sudden kill can't lose them.
 - Idempotency keys for the notes server.

@@ -29,6 +29,9 @@ from gateway.upstreams import Upstreams
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("gateway")
 
+# Part of the shutdown budget inside Docker's 10 seconds; the flush gets 5 (gateway/db.py).
+CONNECTIONS_GRACE_SECONDS = 3
+
 db = Database()
 upstreams = Upstreams(on_change=db.on_upstream_change)
 
@@ -37,12 +40,13 @@ upstreams = Upstreams(on_change=db.on_upstream_change)
 async def lifespan(_: Server) -> AsyncIterator[None]:
     # Entered once when the gateway starts (not once per agent), so each upstream gets
     # exactly one long-lived connection, shared by every agent.
-    async with anyio.create_task_group() as tg:
+    # On shutdown the task group closes first (upstreams, refresh), then db.writing()
+    # flushes the log queue, then the pool closes.
+    async with db.writing(), anyio.create_task_group() as tg:
         await db.start()  # no copy of the settings yet, so wait for the database
         upstreams.apply(db.upstreams)
         await tg.start(upstreams.run)
         tg.start_soon(db.refresh_forever, upstreams.apply)
-        tg.start_soon(db.write_forever)
         yield
         tg.cancel_scope.cancel()
     await db.close()
@@ -93,4 +97,7 @@ if __name__ == "__main__":
         custom_starlette_routes=[Route("/health", health, methods=["GET"])],
     )
     # Every request except /health must carry a valid API key.
-    uvicorn.run(RequireApiKey(app, db), host=host, port=8000, log_level="info")
+    # On shutdown, wait at most 3 seconds for open agent connections. With no limit, one
+    # idle agent would use up Docker's 10 seconds and the log queue would never be flushed.
+    uvicorn.run(RequireApiKey(app, db), host=host, port=8000, log_level="info",
+                timeout_graceful_shutdown=CONNECTIONS_GRACE_SECONDS)

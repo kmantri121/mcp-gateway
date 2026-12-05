@@ -7,6 +7,10 @@ queue that a background task writes in batches, in order, so a call never waits 
 Both have limits. Past either one the gateway fails closed: it refuses calls rather than
 run on rules it can't trust or make calls it can't record.
 
+On a normal shutdown the queue is flushed: the writer finishes its current batch, then
+writes everything still waiting, for at most 5 seconds. A sudden kill (out of memory, power
+loss) gives no chance to run code, so whatever is still queued then is lost.
+
 Connection details come from the standard PostgreSQL environment variables (PGHOST,
 PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE), which asyncpg reads itself, so the password
 is never written into a URL or into code.
@@ -15,7 +19,8 @@ is never written into a URL or into code.
 import logging
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -39,6 +44,10 @@ QUEUE_LIMIT = 10_000
 BATCH_SIZE = 500
 QUERY_TIMEOUT_SECONDS = 5
 BACKOFF_MAX_SECONDS = 30
+# Docker stops a container after 10 seconds. The server waits up to 3 for open connections
+# (gateway/server.py), this is the flush's share, and 2 are spare.
+FLUSH_SECONDS = 5
+SHUTDOWN_RETRY_SECONDS = 0.5
 
 _SELECT_UPSTREAMS = "SELECT name, url FROM upstreams WHERE disabled_at IS NULL ORDER BY id"
 
@@ -88,7 +97,7 @@ class WriteQueue:
     def __init__(self, limit: int = QUEUE_LIMIT):
         self.limit = limit
         self._rows: deque = deque()
-        self._added = anyio.Event()
+        self._woken = anyio.Event()
 
     def __len__(self) -> int:
         return len(self._rows)
@@ -101,14 +110,17 @@ class WriteQueue:
         if self.full:
             return False
         self._rows.append(row)
-        self._added.set()
+        self.wake()
         return True
 
+    def wake(self) -> None:
+        self._woken.set()
+
     async def wait(self) -> None:
-        """Return once at least one row is waiting."""
-        while not self._rows:
-            self._added = anyio.Event()
-            await self._added.wait()
+        """Return once a row is waiting, or wake() was called (the queue may then be empty)."""
+        if not self._rows:
+            self._woken = anyio.Event()
+            await self._woken.wait()
 
     def peek(self, n: int) -> list:
         # Read without removing: rows leave the queue only after they're safely written,
@@ -129,6 +141,7 @@ class Database:
         self.keys: dict[bytes, ApiKey] = {}  # by SHA-256 hash; the keys themselves are never held
         self._loaded_at: float | None = None  # time.monotonic() of the last good refresh
         self.queue = WriteQueue()
+        self._stopping = anyio.Event()  # set on shutdown: write what's left, then return
 
     async def start(self) -> None:
         """Wait until the database answers and the first copy of the settings is loaded.
@@ -177,19 +190,53 @@ class Database:
                 continue
             on_refresh(self.upstreams)
 
+    @asynccontextmanager
+    async def writing(self) -> AsyncIterator[None]:
+        """Write queued rows in the background while the block runs. On leaving it, flush:
+        write what's left, for at most FLUSH_SECONDS, and log any rows that didn't make it."""
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(self.write_forever)
+            try:
+                yield
+            finally:
+                # Not a cancel: the writer finishes the batch it's on (cancelling mid-batch
+                # would leave us unsure whether it was saved), then empties the queue.
+                self._stopping.set()  # wakes a writer that's pausing before a retry
+                self.queue.wake()  # wakes a writer that's waiting for rows
+                # The time limit, in case the database is down: past it, the writer is cancelled.
+                tg.cancel_scope.deadline = anyio.current_time() + FLUSH_SECONDS
+        if self.queue:
+            log.error("database: shutting down with %d log rows not confirmed written", len(self.queue))
+        else:
+            log.info("database: all log rows written")
+
     async def write_forever(self) -> None:
-        """Write queued rows in batches, oldest first. On failure, keep them and try again."""
+        """Write queued rows in batches, oldest first. On failure, keep them and try again.
+
+        Once shutdown starts, it returns as soon as the queue is empty.
+        """
         delay = 0.0
         while True:
-            await self.queue.wait()
+            if not self.queue:
+                if self._stopping.is_set():
+                    return
+                await self.queue.wait()
+                continue
             batch = self.queue.peek(BATCH_SIZE)
             try:
                 # All or nothing (asyncpg 0.22+), so a failed batch is simply retried.
                 await self.pool.executemany(_INSERT_EVENT, [event.row() for event in batch])
             except Exception as exc:
                 log.warning("database: %d log rows waiting (%s)", len(self.queue), _describe(exc))
-                delay = min(max(delay * 2, 1.0), BACKOFF_MAX_SECONDS)
-                await anyio.sleep(delay)
+                if self._stopping.is_set():
+                    # Shutting down: retry often, until the flush's time limit cancels us.
+                    await anyio.sleep(SHUTDOWN_RETRY_SECONDS)
+                else:
+                    delay = min(max(delay * 2, 1.0), BACKOFF_MAX_SECONDS)
+                    # The pause can be 30 seconds, longer than the flush's limit, so
+                    # shutdown cuts it short and the rows get one more try in time.
+                    with anyio.move_on_after(delay):
+                        await self._stopping.wait()
                 continue
             self.queue.drop(len(batch))
             delay = 0.0
