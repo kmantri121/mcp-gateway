@@ -7,6 +7,7 @@ everyday stack on port 8000 and its data are never touched.
 
 import json
 import os
+import re
 import secrets
 import subprocess
 import time
@@ -335,6 +336,18 @@ async def test_50_concurrent_calls():
     assert len(results) == 50 and not any(r.is_error for r in results)
 
 
+def test_healthy_upstreams_keep_their_connection():
+    # The old check was ping, which the 2026-07-28 protocol removed: the notes server
+    # rejected it, so the gateway dropped and rebuilt a healthy connection every 10 seconds.
+    def reconnects():
+        return len(re.findall(r"upstream \w+: connected", compose("logs", "gateway").stdout))
+
+    before = reconnects()
+    time.sleep(25)  # two health checks
+    assert reconnects() == before
+    assert all_up()
+
+
 def test_supergateway_logs_no_file_contents():
     secret = "do-not-log-" + secrets.token_hex(4)
 
@@ -363,7 +376,7 @@ async def test_a_stopped_upstream_is_noticed_hidden_then_recovers():
     async with gateway() as gw:
         compose("stop", "notes")
         try:
-            # No agent call needed: the 10-second ping notices on its own.
+            # No agent call needed: the 10-second health check notices on its own.
             started = time.monotonic()
             wait_for(lambda: health()["notes"] == "down", "notes to be marked down by the health check", timeout=30)
             assert time.monotonic() - started < 20

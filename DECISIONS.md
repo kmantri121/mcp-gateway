@@ -69,8 +69,8 @@ Your Mac
 
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
 - All four containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB).
-- The gateway pings both upstreams every 10 seconds.
-- Regression tests: `uv run pytest` (85 fast tests, a few seconds) and `uv run pytest -m system` (29 full-system tests, about 6 minutes, on a throwaway copy of the stack).
+- The gateway checks both upstreams every 10 seconds by asking for their tool list (a ping until 6 Dec; see section 13).
+- Regression tests: `uv run pytest` (87 fast tests, a few seconds) and `uv run pytest -m system` (30 full-system tests, about 6 minutes, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
 - PostgreSQL uses about 23 MB of its 384 MB cap.
 - Every request needs an API key (`Authorization: Bearer gw_...`); keys are made with `docker compose run --rm admin`.
@@ -310,7 +310,7 @@ The gateway's database login can only insert, so even a compromised gateway can'
 The system tests start a throwaway copy of the whole stack and really restart, stop, and freeze containers while calls go through the gateway, then check what the agent sees. The copy is deleted afterwards, so real data is never touched.
 
 **How does the gateway know a server is down?**
-It pings every upstream every 10 seconds, with 5 seconds to answer. A failed ping marks it down and hides its tools before any agent hits it. Before the regression tests, it only noticed when an agent's call failed.
+It asks every upstream for its tool list every 10 seconds, with 5 seconds to answer. A failed check marks it down and hides its tools before any agent hits it, and the answer keeps each tool and its labels current. (It was a ping until the 2026-07-28 protocol removed ping.) Before the regression tests, it only noticed when an agent's call failed.
 
 **How do agents prove who they are?**
 An API key in the standard `Authorization: Bearer` header on every request. The gateway hashes it and looks the hash up in its in-memory copy of the working keys; anything else gets 401 before MCP even starts. Only hashes are stored, and a key is shown once.
@@ -347,7 +347,7 @@ Agents keep working for up to 5 minutes. The gateway keeps a copy of its setting
 | **Append-only** | Rows can be added but never changed or deleted |
 | **Hash (SHA-256)** | A fixed-size fingerprint of some data; you can't get the data back from it |
 | **Idempotency key** | A unique id per request, so a server that sees the same id twice returns the first result instead of acting again |
-| **Health check (ping)** | A tiny "are you there?" message sent on a timer, so a dead server is noticed before a user hits it |
+| **Health check** | A small "are you there?" request sent on a timer, so a dead server is noticed before a user hits it. Ours asks for the tool list; `ping` was removed from MCP in 2026-07-28 |
 | **Supply-chain attack** | Malicious code arriving through a dependency, often via install scripts |
 
 ---
@@ -377,7 +377,7 @@ Approved and built 22 Oct 2026. Covers the connections, the tool names, and how 
 - **To verify when built:** many agents' calls share one connection; MCP gives each request its own id, so they shouldn't block each other, but this gets a concurrency test.
 
 ### When an upstream is down
-- **Noticed within about 10 seconds** by a ping to each upstream (added after the regression tests showed the gateway otherwise only noticed when an agent's call failed).
+- **Noticed within about 10 seconds** by a health check to each upstream (a tool-list request; originally a ping) (added after the regression tests showed the gateway otherwise only noticed when an agent's call failed).
 - The gateway still starts and keeps serving the other upstream, retrying the broken one in the background with growing gaps.
 - Its tools are left out of the tool list until it's back. This answers the plan's design question: listing tools that can't work only leads agents into failed calls.
 - A call to one of its tools fails at once with "upstream unavailable" instead of waiting for a timeout.
@@ -616,7 +616,17 @@ Decided one question at a time. The database connection was built 27 Oct (`gatew
 ### Found while testing permissions
 - **The admin image was never rebuilt.** It's in the `tools` profile, so `docker compose up --build` skips it. The system tests had been running admin from a stale image without noticing, because the admin code hadn't changed. They now build it explicitly. Day to day the same applies: after changing admin code, run `docker compose build admin`.
 - **OrbStack loses the port forward** when a new gateway container takes the IP address another container has just freed (seen with its Docker 29.4 engine). The startup-with-fs-down test therefore asks the gateway's health from inside its container, and the tests after it use only the database.
-- **The health-check ping is gone from the protocol.** The MCP spec version dated 2026-07-28 removed `ping`, and the notes server answers it with `404 Method not found`. So every 10 seconds the gateway drops a healthy connection and reconnects. It has been happening since week 1 and went unnoticed, because the reconnect takes milliseconds. Still to decide (below).
+- **The health-check ping is gone from the protocol.** The MCP spec version dated 2026-07-28 removed `ping`, and the notes server answers it with `404 Method not found`. So every 10 seconds the gateway dropped a healthy connection and reconnected. It had been happening since week 1 and went unnoticed, because the reconnect takes milliseconds. Fixed 6 Dec (next section).
+
+### Health check: ask for the tool list, not ping (6 Dec)
+- **What we found:** our two upstreams speak different protocol versions. Notes (new SDK) agrees to 2026-07-28, where `ping` is gone but `server/discover` works. The Filesystem server (behind Supergateway) agrees to 2025-11-25, where `ping` works but `discover` doesn't. Tested from inside the gateway's container, twice each.
+- **The check now:** every 10 seconds, `tools/list` with the SDK's cache bypassed (a cached answer proves nothing), 5 seconds to answer. It works on both versions, so there's one code path.
+- **It proves more than "alive":** the server is doing real MCP work.
+- **And it keeps the tool list current:** before, the gateway read each upstream's tools only when it connected, so a tool the server added, removed, or relabelled wasn't seen until a reconnect. That matters because permissions depend on each tool's read-only label. A check that lands on a connection that's already been replaced changes nothing.
+- **Not `ping` on old servers and `discover` on new ones:** two code paths, and a third whenever the protocol changes again. **Not forcing the old protocol:** `ping` would work, but the gateway would be stuck on an outdated version.
+- **Cost:** a tool list is a few KB instead of a tiny ping. Every 10 seconds for two servers, that's nothing.
+- **Tested:** a new system test watches a healthy stack for 25 seconds (two checks) and fails on any reconnect. Against the old code it failed (2 reconnects); against the new code it passes. Fast tests: a failed check drops the connection, a changed tool list is picked up, a check on a replaced connection changes nothing.
+- **Interview line:** "The 2026 MCP spec removed ping, and my two upstreams speak different protocol versions, so the health check asks each one for its tool list instead, the one request every version supports. It proves the server can do real work, and it keeps the gateway's copy of each tool's labels current, which matters because permissions depend on them."
 
 ---
 
@@ -624,7 +634,6 @@ Decided one question at a time. The database connection was built 27 Oct (`gatew
 
 Week 2: control. Each will be added here once decided.
 
-- What the upstream health check uses now that the protocol has no `ping` (found 5 Dec, above).
 - Rate limiting with Redis.
 - Writing the audit log, including the hash chain and redaction.
 - Crash safety for the audit log: whether a call waits until its audit row is saved before it's forwarded, or rows go to a buffer file on a volume first, so a sudden kill can't lose them.

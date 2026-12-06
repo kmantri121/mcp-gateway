@@ -1,9 +1,10 @@
 """Connections from the gateway to its upstream MCP servers.
 
-Each upstream gets one long-lived Client, owned by its own background task. That task
-pings the upstream every 10 seconds, so a dead upstream is noticed before an agent trips
-over it. If the connection dies, only its task fails: the upstream is marked down and
-reconnects with growing gaps, while calls to it fail fast with a clear error.
+Each upstream gets one long-lived Client, owned by its own background task. Every 10 seconds
+that task asks the upstream for its tool list, so a dead upstream is noticed before an agent
+trips over it, and a tool that was added, removed, or relabelled is picked up. If the
+connection dies, only its task fails: the upstream is marked down and reconnects with growing
+gaps, while calls to it fail fast with a clear error.
 
 The list of upstreams comes from the database and can change while the gateway runs:
 apply() starts new upstreams and stops removed or disabled ones, without a restart.
@@ -27,7 +28,7 @@ SEPARATOR = "__"
 _VALID_TOOL_NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 CALL_TIMEOUT_SECONDS = 30
 HEALTH_CHECK_SECONDS = 10
-PING_TIMEOUT_SECONDS = 5
+CHECK_TIMEOUT_SECONDS = 5
 RECONNECT_WAIT_SECONDS = 5
 BACKOFF_MAX_SECONDS = 30
 
@@ -125,17 +126,29 @@ class Upstream:
                 self._on_change(self.name, state, reason)
 
     async def _watch(self, client: Client) -> None:
-        """Return when this connection should be replaced: a call dropped it, or a ping failed."""
+        """Return when this connection should be replaced: a call dropped it, or a health check failed.
+
+        The check is tools/list, not ping: the 2026-07-28 protocol removed ping, and our
+        upstreams speak different versions (notes 2026-07-28, filesystem 2025-11-25).
+        tools/list works on every version, and its answer keeps self.tools current, which
+        matters because permissions depend on each tool's read-only label.
+        """
         while True:
             with anyio.move_on_after(HEALTH_CHECK_SECONDS):
                 await self._lost.wait()
                 return
             try:
-                with anyio.fail_after(PING_TIMEOUT_SECONDS):
-                    await client.send_ping()
+                with anyio.fail_after(CHECK_TIMEOUT_SECONDS):
+                    # bypass: the SDK may cache tool lists, and a cached answer proves nothing.
+                    tools = (await client.list_tools(cache_mode="bypass")).tools
             except Exception as exc:
-                log.warning("upstream %s: ping failed (%s)", self.name, _describe(exc))
+                log.warning("upstream %s: health check failed (%s)", self.name, _describe(exc))
                 return
+            if self.client is client:  # still the current connection
+                latest = {tool.name: tool for tool in tools}
+                if latest != self.tools:
+                    log.info("upstream %s: tool list changed, now %d tools", self.name, len(latest))
+                    self.tools = latest
 
     def _mark_down(self) -> None:
         if self._ready.is_set():

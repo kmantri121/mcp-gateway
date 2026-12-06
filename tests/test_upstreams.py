@@ -3,7 +3,7 @@
 import anyio
 import pytest
 from mcp.shared.exceptions import MCPError
-from mcp.types import CONNECTION_CLOSED, CallToolResult, TextContent, Tool
+from mcp.types import CONNECTION_CLOSED, CallToolResult, ListToolsResult, TextContent, Tool
 
 from gateway import upstreams
 from gateway.upstreams import OutcomeUnknown, Upstream, UpstreamConfig, Upstreams, UpstreamUnavailable, _session_expired
@@ -15,16 +15,19 @@ class FakeClient:
     """Stands in for an upstream connection. Each call uses the next behaviour:
     an exception to raise, "hang" to never answer, or nothing to succeed."""
 
-    def __init__(self, *behaviours, ping_fails=False):
+    def __init__(self, *behaviours, check_fails=False, tool_names=("search_notes",)):
         self.behaviours = list(behaviours)
         self.calls = []
-        self.pings = 0
-        self.ping_fails = ping_fails
+        self.checks = 0
+        self.check_fails = check_fails
+        self.tool_names = list(tool_names)  # what the server lists right now
 
-    async def send_ping(self):
-        self.pings += 1
-        if self.ping_fails:
+    async def list_tools(self, cache_mode="use"):
+        assert cache_mode == "bypass"  # a cached list would prove nothing about the server
+        self.checks += 1
+        if self.check_fails:
             raise ConnectionError("no answer")
+        return ListToolsResult(tools=[tool(n) for n in self.tool_names])
 
     async def call_tool(self, name, arguments):
         self.calls.append(name)
@@ -147,13 +150,13 @@ async def test_a_down_upstream_fails_fast_without_sending():
 
 # --- the 10-second health check ------------------------------------------------------------
 
-async def test_a_failed_ping_drops_the_connection(monkeypatch):
+async def test_a_failed_health_check_drops_the_connection(monkeypatch):
     monkeypatch.setattr(upstreams, "HEALTH_CHECK_SECONDS", 0.01)
-    client = FakeClient(ping_fails=True)
+    client = FakeClient(check_fails=True)
     upstream = connected_upstream(client)
     with anyio.fail_after(1):
         await upstream._watch(client)  # returns, so run() drops this connection and reconnects
-    assert client.pings == 1
+    assert client.checks == 1
 
 
 async def test_a_healthy_upstream_keeps_its_connection(monkeypatch):
@@ -162,8 +165,28 @@ async def test_a_healthy_upstream_keeps_its_connection(monkeypatch):
     upstream = connected_upstream(client)
     with anyio.move_on_after(0.2):
         await upstream._watch(client)
-        pytest.fail("_watch returned while every ping succeeded")
-    assert client.pings >= 5
+        pytest.fail("_watch returned while every health check succeeded")
+    assert client.checks >= 5
+
+
+async def test_the_health_check_picks_up_a_changed_tool_list(monkeypatch):
+    monkeypatch.setattr(upstreams, "HEALTH_CHECK_SECONDS", 0.01)
+    client = FakeClient()
+    upstream = connected_upstream(client)
+    client.tool_names = ["search_notes", "add_note"]  # the server added a tool
+    with anyio.move_on_after(0.1):
+        await upstream._watch(client)
+    assert sorted(upstream.tools) == ["add_note", "search_notes"]
+
+
+async def test_a_check_on_a_replaced_connection_changes_nothing(monkeypatch):
+    monkeypatch.setattr(upstreams, "HEALTH_CHECK_SECONDS", 0.01)
+    old, new = FakeClient(tool_names=["stale"]), FakeClient()
+    upstream = connected_upstream(old)
+    connect(upstream, new, ["search_notes"])  # run() has already moved on to a new connection
+    with anyio.move_on_after(0.1):
+        await upstream._watch(old)
+    assert list(upstream.tools) == ["search_notes"]
 
 
 # --- the merged tool list and routing ------------------------------------------------------
