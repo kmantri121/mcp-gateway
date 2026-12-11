@@ -70,7 +70,7 @@ Your Mac
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
 - All four containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB).
 - The gateway checks both upstreams every 10 seconds by asking for their tool list (a ping until 6 Dec; see section 13).
-- Regression tests: `uv run pytest` (87 fast tests, a few seconds) and `uv run pytest -m system` (30 full-system tests, about 6 minutes, on a throwaway copy of the stack).
+- Regression tests: `uv run pytest` (88 fast tests, a few seconds) and `uv run pytest -m system` (30 full-system tests, about 6 minutes, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
 - PostgreSQL uses about 23 MB of its 384 MB cap.
 - Every request needs an API key (`Authorization: Bearer gw_...`); keys are made with `docker compose run --rm admin`.
@@ -565,7 +565,7 @@ Decided one question at a time. The database connection was built 27 Oct (`gatew
 - **Interview line:** "Keys are a gw_ prefix plus 32 random bytes. The database keeps only a SHA-256 hash and the first 8 characters, so a key can be identified in logs but never recovered."
 
 ### API keys: how they're checked
-- **Against the in-memory copy,** refreshed every 30 seconds with the upstream list, in one read-only transaction so both come from the same moment. Only working keys are loaded: not revoked, and their agent not disabled.
+- **Against the in-memory copy,** refreshed every 30 seconds with the upstream list, in one read-only transaction at REPEATABLE READ so both come from the same moment. Only working keys are loaded: not revoked, and their agent not disabled.
 - **The copy holds hashes, never keys,** so a memory dump doesn't reveal a working key. Lookup is by hash in a dictionary, so response time can't reveal how much of a guess was right.
 - **Cost:** a revoked key keeps working for up to 30 seconds. If the copy is more than 5 minutes old, every request gets 503 (fail closed).
 - **Redis later:** not to store keys (a network trip per request, and a new single point of failure) but as a "refresh now" signal (pub/sub), so every gateway copy drops a revoked key within about a second. Redis arrives with rate limits.
@@ -581,7 +581,7 @@ Decided one question at a time. The database connection was built 27 Oct (`gatew
 - **Interview line:** "Keys are created with a small admin command that uses a separate database login. It stores only the hash, prints the key once, and records who did it in the events table."
 
 ### Permissions: where the rules are kept
-- **In the same in-memory copy** as the keys and upstreams, read in the same 30-second transaction, so all three come from the same moment. Every call checks locally: no network trip, and it keeps working through a short database outage.
+- **In the same in-memory copy** as the keys and upstreams, read in the same 30-second transaction, so all three come from the same moment. That takes REPEATABLE READ: at PostgreSQL's default, READ COMMITTED, each query sees its own moment, so an admin change landing between two queries could be half-loaded until the next refresh. The first version missed this; fixed on 11 Dec. Every call checks locally: no network trip, and it keeps working through a short database outage.
 - **Not Redis,** although PLAN.md first said so. A Redis cache would add a network hop to every call and a second thing that can fail, for no gain at this size. PLAN's "if behind schedule" list already allowed dropping it.
 - **Cost:** a rule change takes up to 30 seconds, like revoking a key. The planned Redis "refresh now" signal fixes both at once.
 - **Interview line:** "Permissions are checked against an in-memory copy of the rules, refreshed every 30 seconds with the rest of the settings. No network hop per call, and it rides out short database outages. The cost is up to 30 seconds before a change applies; a Redis pub/sub signal can make that near-instant."

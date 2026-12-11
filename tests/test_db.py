@@ -25,6 +25,7 @@ class FakePool:
         self.keys = []  # rows as the gateway's key query returns them
         self.rules = []  # rows as the gateway's rule query returns them
         self.down = False
+        self.transactions = []  # the options each transaction was opened with
         self.written = []
         self.write_seconds = 0.0  # how long each batch write takes
         self.writing = anyio.Event()  # set when a batch write starts
@@ -34,7 +35,8 @@ class FakePool:
         yield self
 
     @asynccontextmanager
-    async def transaction(self, readonly=False):
+    async def transaction(self, isolation=None, readonly=False):
+        self.transactions.append({"isolation": isolation, "readonly": readonly})
         yield
 
     async def fetch(self, query):
@@ -88,6 +90,13 @@ async def test_start_waits_for_the_database():
     assert len(attempts) == 2
     assert d.upstreams == [UpstreamConfig("notes", "http://notes:8001/mcp")]
     assert d.refuse_reason() is None
+
+
+async def test_the_settings_load_reads_one_moment():
+    pool = FakePool()
+    await started(pool)
+    # Repeatable read: all the queries in the load see the same moment. Read-only: it changes nothing.
+    assert pool.transactions == [{"isolation": "repeatable_read", "readonly": True}]
 
 
 async def test_nothing_is_allowed_before_the_first_copy():

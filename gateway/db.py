@@ -173,8 +173,10 @@ class Database:
             delay = min(max(delay * 2, 1.0), BACKOFF_MAX_SECONDS)
 
     async def refresh(self) -> None:
-        # One transaction, so the upstreams, keys, and rules are a consistent snapshot.
-        async with self.pool.acquire() as conn, conn.transaction(readonly=True):
+        # Repeatable read, so all three queries see the database at the same moment. PostgreSQL's
+        # default (read committed) gives each query its own moment, so an admin change landing
+        # between two of them could be half-loaded.
+        async with self.pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
             upstream_rows = await conn.fetch(_SELECT_UPSTREAMS)
             key_rows = await conn.fetch(_SELECT_KEYS)
             rule_rows = await conn.fetch(_SELECT_RULES)
