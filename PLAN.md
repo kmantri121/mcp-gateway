@@ -63,7 +63,9 @@ Design questions: Why prefix tool names by server? What should listing tools ret
 - [x] Token-bucket rate limiting per agent and per tool in Redis, made atomic with a Lua script so simultaneous calls cannot slip past the limit
   - [x] The limits: two buckets per call (agent overall, agent on one tool), in calls per minute; defaults 120 and 60; per-agent overrides in a `rate_limits` table, loaded with the other settings and changed with the admin command (13 Dec)
   - [x] The buckets in Redis 8: one Lua script takes from both or neither; a limited call gets a tool error with the exact wait; Redis down means calls go through (fail open), and outages and restarts are logged (13 Dec)
-- [ ] An audit row for every call (agent, tool, decision, status, latency), with secrets in arguments redacted and each row storing a hash of the previous row so tampering is detectable
+- [x] An audit row for every call (agent, tool, decision, status, latency), with secrets in arguments redacted and each row storing a hash of the previous row so tampering is detectable
+  - [x] Every call audited, even denials, with the real reason; secrets cut out by field name and by key shape; one hash chain, a batch at a time under a database lock; `admin verify-audit` names the first broken row (13 Dec)
+  - [x] Crash safety: a call to any tool that isn't read-only is sent only after its "started" row is saved; tested by killing the gateway mid-call, after which `verify-audit` listed the call as "may or may not have run" (13 Dec)
 - [x] Timeouts on every upstream call, so one slow server cannot hang an agent
   - [x] Done in Phase 1 (22 Oct): the gateway's own 30-second timer on every forwarded call; tested with a frozen server, which gave up after 30.03 s
 - [ ] Idempotency keys for the notes server: the gateway gives each call a unique key, and the notes server saves "key done" in the same atomic write as the change, so a retry after an unknown outcome returns the first result instead of acting twice (the Filesystem server can't do this, so its calls are never retried blindly)

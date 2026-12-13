@@ -21,13 +21,16 @@ class FakePool:
     """Stands in for asyncpg's pool. `down = True` makes every query fail like a lost database."""
 
     def __init__(self, upstreams=(("notes", "http://notes:8001/mcp"),)):
-        self.upstreams = [{"name": n, "url": u} for n, u in upstreams]
+        self.upstreams = [{"id": i, "name": n, "url": u} for i, (n, u) in enumerate(upstreams, 1)]
         self.keys = []  # rows as the gateway's key query returns them
         self.rules = []  # rows as the gateway's rule query returns them
         self.limits = []  # rows as the gateway's rate-limit query returns them
         self.down = False
         self.transactions = []  # the options each transaction was opened with
-        self.written = []
+        self.written = []  # events rows
+        self.audit = []  # full audit rows, with prev_hash and row_hash at the end
+        self.started = []  # "started" audit rows, saved one at a time
+        self.locks = []  # advisory locks taken
         self.write_seconds = 0.0  # how long each batch write takes
         self.writing = anyio.Event()  # set when a batch write starts
 
@@ -58,7 +61,18 @@ class FakePool:
             raise ConnectionRefusedError("database down")
         self.writing.set()
         await anyio.sleep(self.write_seconds)
-        self.written.extend(rows)
+        (self.audit if "audit_log" in query else self.written).extend(rows)
+
+    async def execute(self, query, *args):
+        if self.down:
+            raise ConnectionRefusedError("database down")
+        if "pg_advisory_xact_lock" in query:
+            self.locks.append(args[0])
+        else:
+            self.started.append(args)
+
+    async def fetchval(self, query, *args):
+        return self.audit[-1][-1] if self.audit else None  # the last row's hash
 
     async def close(self):
         pass
@@ -123,7 +137,7 @@ async def test_an_outage_keeps_the_last_copy_and_a_recovery_applies_changes(monk
     assert applied == []
 
     pool.down = False
-    pool.upstreams.append({"name": "fs", "url": "http://filesystem:8001/mcp"})
+    pool.upstreams.append({"id": 2, "name": "fs", "url": "http://filesystem:8001/mcp"})
     with anyio.move_on_after(0.1):
         await d.refresh_forever(applied.append)
     assert d.up is True

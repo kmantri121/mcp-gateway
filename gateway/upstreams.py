@@ -19,7 +19,7 @@ import anyio
 import anyio.abc
 from mcp import Client
 from mcp.shared.exceptions import MCPError
-from mcp.types import CONNECTION_CLOSED, INVALID_PARAMS, CallToolResult, TextContent, Tool
+from mcp.types import CONNECTION_CLOSED, INVALID_PARAMS, CallToolResult, Tool
 
 log = logging.getLogger("gateway.upstreams")
 
@@ -45,9 +45,10 @@ class UpstreamConfig:
 OnChange = Callable[[str, str, str | None], None]
 # Called with (upstream name, the upstream's own Tool): may this caller use it?
 Allowed = Callable[[str, Tool], bool]
-# Runs after the permission check, right before a call is sent. A result means "don't send it,
-# answer with this instead" (the rate limiter, in gateway/server.py).
-BeforeSend = Callable[[str, str], Awaitable[CallToolResult | None]]
+# Runs after the permission check, right before a call is sent, with the upstream's name and
+# its own Tool. A result means "don't send it, answer with this instead" (the rate limit and the
+# audit's "started" row, in gateway/server.py).
+BeforeSend = Callable[[str, Tool], Awaitable[CallToolResult | None]]
 
 
 class UpstreamUnavailable(Exception):
@@ -274,10 +275,8 @@ class Upstreams:
             tool = upstream.tools.get(tool_name)
             if tool is None or (allowed is not None and not allowed(upstream.name, tool)):
                 raise MCPError(code=INVALID_PARAMS, message=f"Unknown tool: {name}")
-            if before_send is not None and (answer := await before_send(upstream.name, tool_name)):
+            if before_send is not None and (answer := await before_send(upstream.name, tool)):
                 return answer
-        try:
-            return await upstream.call_tool(tool_name, arguments)
-        except (UpstreamUnavailable, OutcomeUnknown) as exc:
-            # A tool error, not a protocol error, so the agent's model reads the reason.
-            return CallToolResult(is_error=True, content=[TextContent(type="text", text=str(exc))])
+        # UpstreamUnavailable and OutcomeUnknown go up to gateway/server.py, which records which
+        # one it was and turns it into a tool error for the agent.
+        return await upstream.call_tool(tool_name, arguments)

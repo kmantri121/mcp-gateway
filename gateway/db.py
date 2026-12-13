@@ -2,8 +2,13 @@
 
 Settings (the list of upstreams, the active API keys, the permission rules, and the
 rate-limit overrides) are kept as a copy in memory and refreshed every 30 seconds, so a
-short database outage doesn't stop agents. Log rows go into an in-memory queue that a
-background task writes in batches, in order, so a call never waits on a write.
+short database outage doesn't stop agents. Log rows (events and audit rows) go into an
+in-memory queue that a background task writes in batches, in order, so a call never waits on
+a write. The one exception: a "started" audit row, which a call to a tool that isn't read-only
+waits for (save_started), so a sudden kill can't lose the record of a change.
+
+Audit rows join the hash chain as they're written: each batch takes a lock, reads the last
+row's hash, and links its rows on, all in one transaction, so two gateways still make one chain.
 
 Both have limits. Past either one the gateway fails closed: it refuses calls rather than
 run on rules it can't trust or make calls it can't record.
@@ -28,6 +33,7 @@ from datetime import datetime, timezone
 import anyio
 import asyncpg
 
+from gateway.audit import FIRST_PREV_HASH, AuditRow, chain_hash
 from gateway.auth import KEY_START, ApiKey, hash_key
 from gateway.permissions import Permissions, Rule
 from gateway.ratelimits import Limit, Limits
@@ -52,7 +58,7 @@ BACKOFF_MAX_SECONDS = 30
 FLUSH_SECONDS = 5
 SHUTDOWN_RETRY_SECONDS = 0.5
 
-_SELECT_UPSTREAMS = "SELECT name, url FROM upstreams WHERE disabled_at IS NULL ORDER BY id"
+_SELECT_UPSTREAMS = "SELECT id, name, url FROM upstreams WHERE disabled_at IS NULL ORDER BY id"
 
 # Only keys that work right now: not revoked, and their agent not disabled.
 _SELECT_KEYS = """
@@ -78,6 +84,19 @@ _INSERT_EVENT = """
     INSERT INTO events (at, actor, action, subject_type, subject_name, reason)
     VALUES ($1, $2, $3, $4, $5, $6)
 """
+
+_INSERT_AUDIT = """
+    INSERT INTO audit_log (at, agent_id, api_key_id, tool_name, upstream_id, decision, result,
+                           reason, latency_ms, arguments, call_id, prev_hash, row_hash)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13)
+"""
+
+# Any fixed number works, as long as every writer uses the same one. The lock is released
+# when the transaction ends, so a crash can't leave it held.
+CHAIN_LOCK = 7_200_001
+_LOCK_CHAIN = "SELECT pg_advisory_xact_lock($1)"
+# "Started" rows have no hash, so this is the last full row. The primary key index makes it quick.
+_LAST_HASH = "SELECT row_hash FROM audit_log WHERE row_hash IS NOT NULL ORDER BY id DESC LIMIT 1"
 
 
 def _connect() -> "asyncpg.Pool":
@@ -154,6 +173,7 @@ class Database:
         self.pool = None
         self.up = False
         self.upstreams: list[UpstreamConfig] = []
+        self.upstream_ids: dict[str, int] = {}  # for audit rows, which store the upstream's id
         self.keys: dict[bytes, ApiKey] = {}  # by SHA-256 hash; the keys themselves are never held
         self.permissions = Permissions()
         self.limits = Limits()
@@ -190,6 +210,7 @@ class Database:
             rule_rows = await conn.fetch(_SELECT_RULES)
             limit_rows = await conn.fetch(_SELECT_LIMITS)
         self.upstreams = [UpstreamConfig(row["name"], row["url"]) for row in upstream_rows]
+        self.upstream_ids = {row["name"]: row["id"] for row in upstream_rows}
         self.keys = {
             bytes(row["key_hash"]): ApiKey(row["id"], row["key_prefix"], row["agent_id"], row["agent"])
             for row in key_rows
@@ -251,8 +272,7 @@ class Database:
                 continue
             batch = self.queue.peek(BATCH_SIZE)
             try:
-                # All or nothing (asyncpg 0.22+), so a failed batch is simply retried.
-                await self.pool.executemany(_INSERT_EVENT, [event.row() for event in batch])
+                await self._write(batch)
             except Exception as exc:
                 log.warning("database: %d log rows waiting (%s)", len(self.queue), _describe(exc))
                 if self._stopping.is_set():
@@ -268,9 +288,37 @@ class Database:
             self.queue.drop(len(batch))
             delay = 0.0
 
-    def record(self, event: Event) -> None:
-        if not self.queue.put(event):
-            log.error("database: log queue full, dropped event %s %s", event.action, event.subject_name)
+    async def _write(self, batch: list) -> None:
+        # One transaction: all or nothing, so a failed batch is simply retried, and the chain's
+        # lock is held only for as long as this batch takes.
+        events = [row.row() for row in batch if isinstance(row, Event)]
+        audits = [row for row in batch if isinstance(row, AuditRow)]
+        async with self.pool.acquire() as conn, conn.transaction():
+            if events:
+                await conn.executemany(_INSERT_EVENT, events)
+            if audits:
+                await conn.execute(_LOCK_CHAIN, CHAIN_LOCK)
+                prev = await conn.fetchval(_LAST_HASH)
+                prev = FIRST_PREV_HASH if prev is None else bytes(prev)
+                rows = []
+                for audit in audits:
+                    fields = audit.fields()
+                    row_hash = chain_hash(prev, *fields)
+                    rows.append((*fields, prev, row_hash))
+                    prev = row_hash
+                await conn.executemany(_INSERT_AUDIT, rows)
+
+    async def save_started(self, row: AuditRow) -> None:
+        """Save a "started" row now, and return only once PostgreSQL has it. Raises if it can't."""
+        # No lock and no chain: concurrent calls save theirs in parallel.
+        await self.pool.execute(_INSERT_AUDIT, *row.fields(), None, None)
+
+    def record(self, row: Event | AuditRow) -> None:
+        if not self.queue.put(row):
+            if isinstance(row, AuditRow):
+                log.error("database: log queue full, dropped audit row %s %s", row.tool_name, row.decision)
+            else:
+                log.error("database: log queue full, dropped event %s %s", row.action, row.subject_name)
 
     def on_upstream_change(self, name: str, state: str, reason: str | None) -> None:
         self.record(Event(f"upstream_{state}", "upstream", name, reason, at=time.time()))

@@ -239,11 +239,12 @@ async def test_unknown_or_unlisted_tools_are_refused_before_any_upstream(name):
     assert notes.calls == []
 
 
-async def test_failures_reach_the_agent_as_readable_tool_errors():
+async def test_a_down_upstreams_call_is_not_sent_and_says_so():
+    # gateway/server.py records which failure it was, then turns it into a readable tool error
+    # (tested in test_permissions.py).
     gw = gateway_with(notes=(None, []))
-    result = await gw.call_tool("notes__search_notes", {})
-    assert result.is_error
-    assert "unavailable" in result.content[0].text
+    with pytest.raises(UpstreamUnavailable, match="was not sent"):
+        await gw.call_tool("notes__search_notes", {})
 
 
 # --- the upstream list changing while the gateway runs -------------------------------------

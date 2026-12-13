@@ -393,6 +393,94 @@ async def test_50_concurrent_calls():
     assert len(results) == 50 and not any(r.is_error for r in results)
 
 
+# --- the audit log ------------------------------------------------------------------------
+
+def audit_rows(agent):
+    out = sql(f"""select decision, tool_name, coalesce(result, ''), coalesce(reason, ''), call_id is not null,
+                         coalesce(call_id::text, ''), coalesce(arguments::text, '')
+                  from audit_log where agent_id = (select id from agents where name = '{agent}') order by id""")
+    return [line.split("|") for line in out.stdout.splitlines()]
+
+
+def verify_audit():
+    return admin("verify-audit")
+
+
+async def test_every_call_is_audited_and_a_write_has_a_started_row():
+    key = agent_with_key("audit-bot")
+    assert admin("allow", "audit-bot", "notes", "add_note").returncode == 0
+    await wait_for_tools(key, lambda names: "notes__add_note" in names, "the allow rule to land")
+    async with gateway(key) as gw:
+        assert not (await search(gw)).is_error
+        with pytest.raises(Exception, match="Unknown tool"):
+            await gw.call_tool("notes__delete_note", {"note_id": 1})  # denied: no rule
+        added = await gw.call_tool("notes__add_note", {"text": "key gw_" + "k" * 43, "api_key": "hunter2"})
+        assert not added.is_error
+    # Full rows go through the queue, so give the writer a moment.
+    wait_for(lambda: sum(r[0] != "started" for r in audit_rows("audit-bot")) >= 3, "the audit rows", timeout=15)
+    rows = audit_rows("audit-bot")
+    by_kind = {(r[0], r[1]) for r in rows}
+    assert ("allowed", "notes__search_notes") in by_kind
+    assert ("denied", "notes__delete_note") in by_kind
+    started = [r for r in rows if r[0] == "started"]
+    added = [r for r in rows if r[0] == "allowed" and r[1] == "notes__add_note"]
+    assert len(started) == 1 and len(added) == 1 and started[0][5] == added[0][5]  # linked by call_id
+    search_row = next(r for r in rows if r[1] == "notes__search_notes")
+    assert search_row[4] == "f"  # a read gets no started row
+    denied = next(r for r in rows if r[0] == "denied")
+    assert denied[3] == "not labelled read-only, and no rule allows it"
+    assert json.loads(added[0][6]) == {"text": "key [redacted]", "api_key": "[redacted]"}
+    assert "hunter2" not in sql("select arguments::text from audit_log").stdout
+
+
+def test_verify_audit_passes_then_catches_an_edit_and_a_deletion():
+    ok = verify_audit()
+    assert ok.returncode == 0 and "Audit log OK" in ok.stdout, ok.stdout + ok.stderr
+    first = sql("select min(id) from audit_log where row_hash is not null").stdout.strip()
+    # The builder login owns the table, so it can do what the gateway's login can't.
+    original = sql(f"select coalesce(reason, '') from audit_log where id = {first}").stdout.strip()
+    sql(f"update audit_log set reason = 'nothing to see' where id = {first}")
+    try:
+        edited = verify_audit()
+        assert edited.returncode == 1 and f"Broken at audit row {first}: its contents were changed" in edited.stderr
+    finally:
+        sql(f"update audit_log set reason = nullif('{original}', '') where id = {first}")
+    sql(f"create table audit_backup as select * from audit_log where id = {first}; delete from audit_log where id = {first}")
+    try:
+        deleted = verify_audit()
+        assert deleted.returncode == 1 and "doesn't link to the row before it" in deleted.stderr, deleted.stderr
+    finally:
+        sql("insert into audit_log overriding system value select * from audit_backup; drop table audit_backup")
+    assert verify_audit().returncode == 0
+
+
+async def test_a_crash_mid_write_leaves_a_started_row_with_no_result():
+    marker = "crash marker 5519"
+    compose("pause", "notes")  # the call will hang at the upstream
+    try:
+        with anyio.move_on_after(60):
+            async with anyio.create_task_group() as tg:
+                async def hanging_write():
+                    try:
+                        async with gateway() as gw:
+                            await gw.call_tool("notes__add_note", {"text": marker})
+                    except Exception:
+                        pass  # the gateway is killed under it
+                tg.start_soon(hanging_write)
+                wait_started = f"select count(*) from audit_log where decision = 'started' and arguments->>'text' = '{marker}'"
+                while (await anyio.to_thread.run_sync(sql, wait_started)).stdout.strip() != "1":
+                    await anyio.sleep(0.2)
+                compose("kill", "gateway")  # SIGKILL: no code runs, nothing is flushed
+                tg.cancel_scope.cancel()
+    finally:
+        compose("unpause", "notes")
+    compose("start", "gateway")
+    wait_for(all_up, "the gateway to come back", timeout=90)
+    report = verify_audit()
+    assert report.returncode == 0, report.stderr
+    assert "started but have no result" in report.stdout and "notes__add_note" in report.stdout, report.stdout
+
+
 # --- rate limits in Redis -----------------------------------------------------------------
 
 def agent_with_key(name, *limits):
@@ -567,6 +655,9 @@ async def test_a_database_outage_does_not_stop_agents_and_loses_no_events():
         async with gateway() as gw:
             # Running on the in-memory copy of the settings.
             assert not (await gw.call_tool("notes__search_notes", {"query": "x"})).is_error
+            # A write needs its "started" row saved first, so it isn't sent.
+            wrote = await gw.call_tool("notes__add_note", {"text": "during the outage"})
+            assert wrote.is_error and "couldn't record this call, so it was not sent" in text(wrote)
         # Something worth recording happens while the database is down.
         compose("stop", "notes")
         try:
@@ -610,7 +701,7 @@ def test_the_gateway_login_can_read_and_append_but_never_change_the_logs():
     sql("insert into agents (name, owner) values ('test-bot', 'tests') on conflict do nothing")
     allowed = [
         "select count(*) from agents",
-        "insert into audit_log (tool_name, decision, result) values ('notes__search_notes', 'allowed', 'ok')",
+        "insert into audit_log (tool_name, decision, call_id) values ('notes__add_note', 'started', gen_random_uuid())",
         "insert into events (actor, action, subject_type, subject_name) values ('gateway', 'upstream_down', 'upstream', 'fs')",
     ]
     refused = [
@@ -641,6 +732,9 @@ def test_the_gateway_login_can_read_and_append_but_never_change_the_logs():
         "insert into upstreams (name, url) values ('my-server', 'http://x/mcp')",
         "insert into upstreams (name, url) values ('ftp', 'ftp://x')",
         "insert into audit_log (tool_name, decision, result) values ('x', 'denied', 'ok')",
+        # Every full audit row is in the hash chain; a "started" row names its call.
+        "insert into audit_log (tool_name, decision, result) values ('x', 'allowed', 'ok')",
+        "insert into audit_log (tool_name, decision) values ('x', 'started')",
         "insert into api_keys (agent_id, key_hash, key_prefix) values (1, 'short', 'gw_x')",
         "insert into agents (name, owner) values ('rules-bot', 'tests') on conflict do nothing;"
         " insert into upstreams (name, url) values ('maybe', 'http://maybe/mcp') on conflict do nothing;"

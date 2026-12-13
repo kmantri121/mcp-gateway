@@ -12,6 +12,7 @@
     docker compose run --rm admin limit research-bot notes add_note 5/min
     docker compose run --rm admin remove-limit research-bot notes add_note
     docker compose run --rm admin list-limits
+    docker compose run --rm admin verify-audit                   # check the audit log's hash chain
 
 The gateway's own login can only read these tables, so it can never create a key. Every
 change is written together with its events row in one transaction: both or neither.
@@ -27,6 +28,7 @@ import sys
 
 import asyncpg
 
+from gateway.audit import FIRST_PREV_HASH, chain_hash
 from gateway.auth import hash_key, label, new_key
 from gateway.ratelimits import DEFAULT_OVERALL, DEFAULT_PER_TOOL
 
@@ -275,8 +277,51 @@ async def list_keys(conn) -> None:
         print(f"{row['key_prefix']:<10} {row['agent']:<24} {row['created_at']:%Y-%m-%d %H:%M} {status}")
 
 
+_CHAIN = """
+    SELECT id, at, agent_id, api_key_id, tool_name, upstream_id, decision, result, reason, latency_ms,
+           arguments::text AS arguments, call_id, prev_hash, row_hash
+    FROM audit_log WHERE decision <> 'started' ORDER BY id
+"""
+
+# A call to a tool that isn't read-only saves a "started" row before it's sent; its full row
+# follows. One with no full row: the gateway stopped while the call was in flight (or it still is).
+_UNFINISHED = """
+    SELECT s.id, s.at, s.tool_name, a.name AS agent
+    FROM audit_log s LEFT JOIN agents a ON a.id = s.agent_id
+    WHERE s.decision = 'started'
+      AND NOT EXISTS (SELECT 1 FROM audit_log f WHERE f.call_id = s.call_id AND f.decision <> 'started')
+    ORDER BY s.id
+"""
+
+
+async def verify_audit(conn) -> None:
+    """Recompute every hash in the chain, oldest first, and stop at the first that doesn't match."""
+    prev, count = FIRST_PREV_HASH, 0
+    # One snapshot, so rows the gateway adds meanwhile can't make the check flicker.
+    async with conn.transaction(isolation="repeatable_read", readonly=True):
+        async for row in conn.cursor(_CHAIN):
+            if bytes(row["prev_hash"]) != prev:
+                raise AdminError(f"Broken at audit row {row['id']}: it doesn't link to the row before it, "
+                                 f"so a row was deleted or inserted there. {count} rows before it check out.")
+            fields = [row[c] for c in ("at", "agent_id", "api_key_id", "tool_name", "upstream_id", "decision",
+                                       "result", "reason", "latency_ms", "arguments", "call_id")]
+            if chain_hash(prev, *fields) != bytes(row["row_hash"]):
+                raise AdminError(f"Broken at audit row {row['id']}: its contents were changed after it was "
+                                 f"written. {count} rows before it check out.")
+            prev, count = bytes(row["row_hash"]), count + 1
+        unfinished = await conn.fetch(_UNFINISHED)
+    print(f"Audit log OK: {count} rows, every hash matches.")
+    # The chain can't show rows cut off the end. Keeping this hash somewhere else can.
+    print(f"Latest hash: {prev.hex()} (keep a copy elsewhere to also catch rows removed from the end)")
+    if unfinished:
+        print(f"\n{len(unfinished)} call(s) started but have no result: the gateway stopped while they were "
+              "in flight, or they still are. They may or may not have run:")
+        for row in unfinished:
+            print(f"  row {row['id']}  {row['at']:%Y-%m-%d %H:%M:%S}  {row['agent'] or '?'}  {row['tool_name']}")
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="admin", description="Manage the gateway's agents, API keys, permission rules, and rate limits.")
+    parser = argparse.ArgumentParser(prog="admin", description="Manage the gateway's agents, API keys, permission rules, and rate limits, and check its audit log.")
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser("create-agent", help="add an agent")
     p.add_argument("name")
@@ -302,6 +347,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("agent")
     p.add_argument("target", nargs="*", metavar="upstream tool", help="leave out for the agent's overall limit")
     commands.add_parser("list-limits", help="every limit that differs from the defaults, by agent")
+    commands.add_parser("verify-audit", help="check the audit log's hash chain, and list calls with no result")
     return parser
 
 
@@ -333,8 +379,10 @@ async def main(argv: list[str]) -> int:
             await set_limit(conn, args.agent, args.upstream, args.tool, args.rate)
         elif args.command == "remove-limit":
             await remove_limit(conn, args.agent, args.upstream, args.tool)
-        else:
+        elif args.command == "list-limits":
             await list_limits(conn)
+        else:
+            await verify_audit(conn)
     except AdminError as exc:
         print(exc, file=sys.stderr)
         return 1

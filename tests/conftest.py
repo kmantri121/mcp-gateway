@@ -43,6 +43,7 @@ class FakeRedis:
         self.delay = 0.0
         self.run_id = "run-1"
         self.calls = []  # (keys, args) of each script call
+        self.pings = 0  # connections opened in advance (Buckets.warm)
 
     def register_script(self, source):
         async def script(keys, args):
@@ -52,6 +53,13 @@ class FakeRedis:
                 raise self.error
             return self.answer
         return script
+
+    async def ping(self):
+        self.pings += 1
+        await anyio.sleep(self.delay)
+        if self.error:
+            raise self.error
+        return True
 
     async def info(self, section):
         await anyio.sleep(self.delay)

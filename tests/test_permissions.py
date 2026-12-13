@@ -11,11 +11,12 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolRequestParams, CallToolResult, TextContent, Tool, ToolAnnotations
 
 from gateway import server
+from gateway.audit import AuditRow
 from gateway.auth import ApiKey
 from gateway.db import Database
 from gateway.permissions import Permissions, Rule
 from gateway.ratelimits import Buckets, Limit, Limits
-from gateway.upstreams import UpstreamConfig, Upstreams
+from gateway.upstreams import OutcomeUnknown, UpstreamConfig, Upstreams
 
 pytestmark = pytest.mark.anyio
 
@@ -86,10 +87,16 @@ def test_the_reason_says_why():
 class FakeClient:
     def __init__(self):
         self.calls = []
+        self.steps = []  # "started" rows saved and calls sent, in order
+        self.error: Exception | None = None  # raise this instead of answering
+        self.answer_error = False  # answer with a tool error
 
     async def call_tool(self, name, arguments):
         self.calls.append(name)
-        return CallToolResult(content=[TextContent(type="text", text=f"ran {name}")])
+        self.steps.append(f"sent {name}")
+        if self.error:
+            raise self.error
+        return CallToolResult(is_error=self.answer_error, content=[TextContent(type="text", text=f"ran {name}")])
 
 
 @pytest.fixture
@@ -102,9 +109,25 @@ def notes(monkeypatch, fake_redis):
     upstream._lost = anyio.Event()
     upstream._ready.set()
     monkeypatch.setattr(server, "upstreams", gw)
-    monkeypatch.setattr(server, "db", Database())
+    db = Database()
+    db.upstream_ids = {"notes": 7}
+    db.started_rows, db.started_fails = [], False
+
+    async def save_started(row):  # stands in for the insert that waits on PostgreSQL
+        if db.started_fails:
+            raise ConnectionRefusedError("database down")
+        db.started_rows.append(row)
+        client.steps.append(f"started {row.tool_name}")
+
+    db.save_started = save_started
+    monkeypatch.setattr(server, "db", db)
     monkeypatch.setattr(server, "buckets", Buckets(client=fake_redis))
     return client
+
+
+def audited() -> list:
+    """The full audit rows waiting in the gateway's queue (no writer runs in these tests)."""
+    return [row for row in server.db.queue.peek(100) if isinstance(row, AuditRow)]
 
 
 def as_agent(agent_id):
@@ -202,3 +225,122 @@ async def test_redis_down_lets_the_call_through(notes, fake_redis):
     fake_redis.error = ConnectionError("Connection refused")
     result = await server.call_tool(as_agent(BOT), CallToolRequestParams(name="notes__search_notes", arguments={}))
     assert not result.is_error and notes.calls == ["search_notes"]
+
+
+# --- the audit log on the call path -------------------------------------------------------
+
+def call(name, arguments=None, agent=BOT):
+    return server.call_tool(as_agent(agent), CallToolRequestParams(name=name, arguments=arguments or {}))
+
+
+async def test_a_read_only_call_is_audited_after_it_runs_with_no_started_row(notes):
+    set_rules()
+    await call("notes__search_notes", {"query": "milk"})
+    assert server.db.started_rows == []
+    (row,) = audited()
+    assert (row.agent_id, row.api_key_id, row.tool_name, row.upstream_id) == (BOT, 1, "notes__search_notes", 7)
+    assert (row.decision, row.result, row.reason, row.call_id) == ("allowed", "ok", None, None)
+    assert row.arguments == {"query": "milk"} and row.latency_ms >= 0
+
+
+async def test_a_write_is_sent_only_after_its_started_row_is_saved(notes):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    await call("notes__add_note", {"text": "hi"})
+    assert notes.steps == ["started notes__add_note", "sent add_note"]
+    (started,) = server.db.started_rows
+    (row,) = audited()
+    assert started.decision == "started" and started.result is None
+    assert started.call_id is not None and started.call_id == row.call_id  # the two rows are linked
+    assert (row.decision, row.result) == ("allowed", "ok")
+
+
+async def test_an_unlabelled_tool_counts_as_a_write(notes):
+    server.upstreams._by_name["notes"].tools["mystery"] = UNLABELLED
+    set_rules(Rule(BOT, "notes", "mystery", "allow"))
+    await call("notes__mystery")
+    assert notes.steps == ["started notes__mystery", "sent mystery"]
+
+
+async def test_a_write_whose_started_row_cant_be_saved_is_not_sent(notes, caplog):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    server.db.started_fails = True
+    result = await call("notes__add_note")
+    assert result.is_error and "couldn't record this call, so it was not sent" in result.content[0].text
+    assert notes.calls == []
+    (row,) = audited()
+    assert (row.decision, row.reason) == ("denied", "couldn't save the started row; not sent")
+
+
+async def test_a_read_is_not_held_up_by_the_database(notes):
+    set_rules()
+    server.db.started_fails = True
+    result = await call("notes__search_notes")
+    assert not result.is_error and notes.calls == ["search_notes"]
+
+
+async def test_a_denied_call_is_audited_with_the_real_reason(notes):
+    set_rules()
+    with pytest.raises(MCPError):
+        await call("notes__delete_note")
+    (row,) = audited()
+    assert (row.decision, row.result) == ("denied", None)
+    assert row.reason == "not labelled read-only, and no rule allows it"
+    assert server.db.started_rows == []
+
+
+async def test_an_unknown_tool_is_audited_as_denied(notes):
+    set_rules()
+    with pytest.raises(MCPError):
+        await call("nope__thing")
+    (row,) = audited()
+    assert (row.decision, row.reason, row.upstream_id) == ("denied", "unknown tool", None)
+
+
+async def test_a_rate_limited_call_is_audited_and_saves_no_started_row(notes, fake_redis):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    fake_redis.answer = [2, 3500]
+    await call("notes__add_note")
+    assert server.db.started_rows == []
+    (row,) = audited()
+    assert (row.decision, row.result, row.reason) == ("rate_limited", None, "tool limit, retry in 4s")
+
+
+@pytest.mark.parametrize(("error", "answer_error", "result"), [
+    (None, True, "tool_error"),  # the tool ran and reported a failure
+    (OutcomeUnknown("Lost the connection. The call may or may not have run."), False, "unknown"),
+    (MCPError(code=-32602, message="bad arguments"), False, "tool_error"),  # the upstream's own error answer
+])
+async def test_each_outcome_is_recorded(notes, error, answer_error, result):
+    set_rules()
+    notes.error, notes.answer_error = error, answer_error
+    try:
+        answer = await call("notes__search_notes")
+        assert answer.is_error  # the agent always hears about it
+    except MCPError:
+        assert isinstance(error, MCPError)
+    (row,) = audited()
+    assert (row.decision, row.result) == ("allowed", result)
+
+
+async def test_a_down_upstream_is_audited_as_not_sent(notes):
+    set_rules()
+    server.upstreams._by_name["notes"].client = None
+    await call("notes__search_notes")
+    (row,) = audited()
+    assert (row.decision, row.reason) == ("denied", "upstream unavailable; not sent")
+
+
+async def test_a_refused_call_is_audited(notes):
+    set_rules()
+    server.db._loaded_at = time.monotonic() - 600  # settings too old: fail closed
+    await call("notes__search_notes")
+    (row,) = audited()
+    assert (row.decision, row.reason) == ("denied", "gateway: its settings are more than 5 minutes old")
+
+
+async def test_secrets_never_reach_the_audit_row(notes):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    await call("notes__add_note", {"text": "key gw_" + "a" * 43 + " here", "api_key": "hunter2"})
+    (row,) = audited()
+    assert row.arguments == {"text": "key [redacted] here", "api_key": "[redacted]"}
+    assert server.db.started_rows[0].arguments == row.arguments

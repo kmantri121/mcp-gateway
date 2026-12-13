@@ -95,10 +95,17 @@ CREATE TABLE public.audit_log (
     arguments jsonb,
     prev_hash bytea,
     row_hash bytea,
+    call_id uuid,
+    CONSTRAINT audit_log_chain_check CHECK (
+CASE
+    WHEN (decision = 'started'::text) THEN ((prev_hash IS NULL) AND (row_hash IS NULL))
+    ELSE ((COALESCE(length(prev_hash), 0) = 32) AND (COALESCE(length(row_hash), 0) = 32))
+END),
     CONSTRAINT audit_log_check CHECK (((decision = 'allowed'::text) = (result IS NOT NULL))),
-    CONSTRAINT audit_log_decision_check CHECK ((decision = ANY (ARRAY['allowed'::text, 'denied'::text, 'rate_limited'::text]))),
+    CONSTRAINT audit_log_decision_check CHECK ((decision = ANY (ARRAY['started'::text, 'allowed'::text, 'denied'::text, 'rate_limited'::text]))),
     CONSTRAINT audit_log_latency_ms_check CHECK ((latency_ms >= 0)),
-    CONSTRAINT audit_log_result_check CHECK ((result = ANY (ARRAY['ok'::text, 'tool_error'::text, 'unavailable'::text, 'unknown'::text])))
+    CONSTRAINT audit_log_result_check CHECK ((result = ANY (ARRAY['ok'::text, 'tool_error'::text, 'unavailable'::text, 'unknown'::text]))),
+    CONSTRAINT audit_log_started_call_check CHECK (((decision <> 'started'::text) OR (call_id IS NOT NULL)))
 );
 
 
@@ -372,6 +379,20 @@ CREATE INDEX audit_log_at ON public.audit_log USING btree (at);
 
 
 --
+-- Name: audit_log_call_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_log_call_id ON public.audit_log USING btree (call_id) WHERE (call_id IS NOT NULL);
+
+
+--
+-- Name: audit_log_started_call_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX audit_log_started_call_id ON public.audit_log USING btree (call_id) WHERE (decision = 'started'::text);
+
+
+--
 -- Name: events_at; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -468,4 +489,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261023000005'),
     ('20261023000006'),
     ('20261027000001'),
-    ('20261213000001');
+    ('20261213000001'),
+    ('20261213000002');

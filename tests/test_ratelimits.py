@@ -8,7 +8,7 @@ import time
 import pytest
 
 from gateway.admin import _parser, _rate, _upstream_and_tool
-from gateway.ratelimits import Buckets, Limit, Limits, Refusal, per_minute_setting
+from gateway.ratelimits import POOL_SIZE, Buckets, Limit, Limits, Refusal, per_minute_setting
 
 pytestmark = pytest.mark.anyio
 
@@ -126,3 +126,20 @@ async def test_the_check_notices_a_restart_an_outage_and_the_recovery(fake_redis
     fake_redis.error, fake_redis.run_id = None, "run-3"
     await buckets.check()
     assert changes == ["restarted", "down", "up", "restarted"] and buckets.status() == "up"
+
+
+async def test_connections_are_opened_in_advance_whenever_they_may_be_new(fake_redis):
+    # A burst on new connections could run past the 0.1-second limit and go through unlimited.
+    buckets = Buckets(client=fake_redis)
+    await buckets.check()
+    assert fake_redis.pings == POOL_SIZE  # first connection
+    await buckets.check()
+    assert fake_redis.pings == POOL_SIZE  # nothing changed: no extra load
+    fake_redis.run_id = "run-2"
+    await buckets.check()
+    assert fake_redis.pings == 2 * POOL_SIZE  # a restart closed them all
+    fake_redis.error = ConnectionError("Connection refused")
+    await buckets.check()
+    fake_redis.error = None
+    await buckets.check()
+    assert fake_redis.pings == 3 * POOL_SIZE  # back up after an outage

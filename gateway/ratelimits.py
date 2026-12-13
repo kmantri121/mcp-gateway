@@ -34,6 +34,11 @@ log = logging.getLogger("gateway.ratelimits")
 # A slow Redis is worse than a dead one: every call would wait on it.
 REDIS_TIMEOUT_SECONDS = 0.1
 CHECK_SECONDS = 10
+# Opened in advance (see warm()), because a new connection takes 5-25 ms against under 1 ms
+# for an open one: a burst of calls on new connections could run past the 0.1-second limit
+# and go through unlimited. Each call holds one for under a millisecond, so 10 serve thousands
+# of calls a second; past that, a call waits for a free one, within the same 0.1 seconds.
+POOL_SIZE = 10
 
 
 def per_minute_setting(name: str, default: int) -> int:
@@ -121,7 +126,9 @@ class Refusal:
 
 
 def _connect() -> redis.Redis:
-    return redis.Redis(
+    pool = redis.BlockingConnectionPool(
+        max_connections=POOL_SIZE,
+        timeout=REDIS_TIMEOUT_SECONDS,  # the longest a call waits for a free connection
         host=os.environ.get("REDIS_HOST", "127.0.0.1"),
         password=os.environ.get("REDIS_PASSWORD"),
         socket_timeout=REDIS_TIMEOUT_SECONDS,
@@ -129,6 +136,7 @@ def _connect() -> redis.Redis:
         retry=Retry(NoBackoff(), 0),  # no quiet retries: one try, then fail open
         decode_responses=True,
     )
+    return redis.Redis(connection_pool=pool)
 
 
 def _describe(exc: BaseException) -> str:
@@ -171,16 +179,31 @@ class Buckets:
         except Exception as exc:
             self._down(exc)
             return
+        restarted = self._run_id is not None and run_id != self._run_id
+        if self.up is not True or restarted:
+            # A first connection, a recovery, or a restart (which closed every connection):
+            # open the whole pool now, not during the next burst of calls.
+            await self.warm()
         if self.up is None:
             log.info("redis: connected")
         elif not self.up:
             log.info("redis: back up, rate limits apply again")
             self._changed("up", None)
-        if self._run_id is not None and run_id != self._run_id:
+        if restarted:
             log.warning("redis: restarted, rate-limit buckets reset to full")
             self._changed("restarted", "new run_id: every bucket starts full")
         self._run_id = run_id
         self.up = True
+
+    async def warm(self) -> None:
+        """Open every connection in the pool: POOL_SIZE pings at once each need their own."""
+        try:
+            with anyio.fail_after(1):  # once, off the call path, so it can take longer
+                async with anyio.create_task_group() as tg:
+                    for _ in range(POOL_SIZE):
+                        tg.start_soon(self._client.ping)
+        except Exception as exc:  # only a head start: calls still work without it
+            log.warning("redis: couldn't open every connection in advance (%s)", _describe(exc))
 
     def _down(self, exc: BaseException) -> None:
         if self.up is not False:  # log the change, not every failed call

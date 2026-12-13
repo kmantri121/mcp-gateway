@@ -9,26 +9,31 @@ for the database; after that it rides out short outages on its in-memory copy.
 
 Each agent sees and can call only the tools its permissions allow (gateway/permissions.py),
 and each call it's allowed is then checked against its rate limits (gateway/ratelimits.py).
+Every call gets an audit row (gateway/audit.py), and a call to a tool that isn't read-only
+is only sent once its "started" row is saved.
 """
 
 import logging
 import os
 from collections.abc import AsyncIterator
+import uuid
 from contextlib import asynccontextmanager
 
 import anyio
 import uvicorn
 from mcp.server.lowlevel import Server
+from mcp.shared.exceptions import MCPError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, TextContent, Tool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from gateway.audit import AuditRow, redact
 from gateway.auth import ApiKey, RequireApiKey
 from gateway.db import Database
 from gateway.ratelimits import Buckets
-from gateway.upstreams import SEPARATOR, Upstreams
+from gateway.upstreams import SEPARATOR, OutcomeUnknown, Upstreams, UpstreamUnavailable
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("gateway")
@@ -74,35 +79,51 @@ def _may_list(caller: ApiKey | None):
     return allowed
 
 
-def _may_call(caller: ApiKey | None):
+def _may_call(caller: ApiKey | None, audit: AuditRow):
     def allowed(upstream: str, tool: Tool) -> bool:
         if caller is None:  # can't happen behind RequireApiKey; refuse if it ever does
+            audit.reason = "no API key"
             return False
         decision = db.permissions.decide(caller.agent_id, upstream, tool)
         if not decision.allowed:
-            # The real reason stays here; the agent only hears "Unknown tool".
+            # The real reason stays here and in the audit log; the agent only hears "Unknown tool".
             log.warning("refused %s%s%s for %s: %s", upstream, SEPARATOR, tool.name, _who(caller), decision.reason)
+            audit.reason = decision.reason
         return decision.allowed
     return allowed
 
 
-def _limit(caller: ApiKey):
-    async def before_send(upstream: str, tool: str) -> CallToolResult | None:
-        agent = caller.agent_id
-        refusal = await buckets.take(agent, upstream, tool,
-                                     db.limits.overall(agent), db.limits.per_tool(agent, upstream, tool))
-        if refusal is None:
-            return None
-        name, wait = f"{upstream}{SEPARATOR}{tool}", refusal.retry_after_seconds
-        log.warning("rate-limited %s for %s: %s limit, retry in %ds", name, _who(caller), refusal.limit, wait)
-        # A tool error, not a protocol error, so the agent's model reads it and can wait.
-        too_many = f"calls to {name}" if refusal.limit == "tool" else "calls in total"
-        return CallToolResult(
-            is_error=True,
-            content=[TextContent(type="text", text=f"Rate limited: too many {too_many}. "
-                                                   f"Try again in {wait} second{'' if wait == 1 else 's'}.")],
-            structured_content={"error": "rate_limited", "limit": refusal.limit, "retry_after_seconds": wait},
-        )
+def _error(text: str) -> CallToolResult:
+    # A tool error, not a protocol error, so the agent's model reads the reason.
+    return CallToolResult(is_error=True, content=[TextContent(type="text", text=text)])
+
+
+def _before_send(caller: ApiKey, audit: AuditRow):
+    """The last checks before a call is sent: the rate limit, then the "started" row."""
+    async def before_send(upstream: str, tool: Tool) -> CallToolResult | None:
+        agent, name = caller.agent_id, f"{upstream}{SEPARATOR}{tool.name}"
+        refusal = await buckets.take(agent, upstream, tool.name,
+                                     db.limits.overall(agent), db.limits.per_tool(agent, upstream, tool.name))
+        if refusal is not None:
+            wait = refusal.retry_after_seconds
+            log.warning("rate-limited %s for %s: %s limit, retry in %ds", name, _who(caller), refusal.limit, wait)
+            audit.finish("rate_limited", reason=f"{refusal.limit} limit, retry in {wait}s")
+            too_many = f"calls to {name}" if refusal.limit == "tool" else "calls in total"
+            result = _error(f"Rate limited: too many {too_many}. Try again in {wait} second{'' if wait == 1 else 's'}.")
+            result.structured_content = {"error": "rate_limited", "limit": refusal.limit, "retry_after_seconds": wait}
+            return result
+        # Anything not labelled read-only may change something, so it's sent only once
+        # PostgreSQL has its "started" row. Then a crash can't lose the record of a change.
+        if not (tool.annotations is not None and tool.annotations.read_only_hint is True):
+            audit.call_id = uuid.uuid4()
+            try:
+                await db.save_started(audit.started())
+            except Exception as exc:
+                log.error("couldn't save the started row for %s by %s, not sent: %s", name, _who(caller), exc)
+                audit.finish("denied", reason="couldn't save the started row; not sent")
+                return _error("The gateway couldn't record this call, so it was not sent. Try again shortly.")
+        audit.sent = True
+        return None
     return before_send
 
 
@@ -111,16 +132,41 @@ async def list_tools(ctx, params: PaginatedRequestParams | None) -> ListToolsRes
 
 
 async def call_tool(ctx, params: CallToolRequestParams) -> CallToolResult:
+    caller = _caller(ctx)
+    arguments = params.arguments or {}
+    audit = AuditRow(params.name, caller.agent_id if caller else None, caller.key_id if caller else None,
+                     redact(arguments), db.upstream_ids.get(params.name.partition(SEPARATOR)[0]))
     # Fail closed: a call the gateway can't check or record is refused, never sent.
     if reason := db.refuse_reason():
-        return CallToolResult(is_error=True, content=[TextContent(
-            type="text", text=f"The gateway can't verify access right now ({reason}). "
-                              "The call was not sent. Try again shortly.",
-        )])
-    caller = _caller(ctx)
+        db.record(audit.finish("denied", reason=f"gateway: {reason}"))
+        return _error(f"The gateway can't verify access right now ({reason}). The call was not sent. Try again shortly.")
     log.info("call %s by %s", params.name, _who(caller))
-    return await upstreams.call_tool(params.name, params.arguments or {}, _may_call(caller),
-                                     _limit(caller) if caller else None)
+    try:
+        result = await upstreams.call_tool(params.name, arguments, _may_call(caller, audit),
+                                           _before_send(caller, audit) if caller else None)
+    except MCPError as exc:
+        if audit.sent:  # the upstream's own error answer
+            db.record(audit.finish("allowed", "tool_error", exc.error.message))
+        else:  # an unknown tool, or a denied one
+            db.record(audit.finish("denied", reason=audit.reason or "unknown tool"))
+        raise
+    except UpstreamUnavailable as exc:
+        # Sent but rejected unrun, or never sent because the upstream was already down.
+        db.record(audit.finish("allowed", "unavailable", str(exc)) if audit.sent
+                  else audit.finish("denied", reason="upstream unavailable; not sent"))
+        return _error(str(exc))
+    except OutcomeUnknown as exc:
+        db.record(audit.finish("allowed", "unknown", str(exc)))
+        return _error(str(exc))
+    except BaseException:
+        # Cancelled (say, the gateway is stopping) or a bug: the outcome isn't known.
+        if audit.sent:
+            db.record(audit.finish("allowed", "unknown", "the gateway stopped waiting for the answer"))
+        raise
+    if audit.decision is None:  # not refused by a last check, so it ran
+        audit.finish("allowed", "tool_error" if result.is_error else "ok")
+    db.record(audit)
+    return result
 
 
 async def health(request: Request) -> JSONResponse:

@@ -72,11 +72,12 @@ Your Mac
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
 - All five containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB; Redis 64 MB).
 - The gateway checks both upstreams every 10 seconds by asking for their tool list (a ping until 6 Dec; see section 13).
-- Regression tests: `uv run pytest` (107 fast tests, a few seconds) and `uv run pytest -m system` (37 full-system tests, about 7 minutes, on a throwaway copy of the stack).
+- Regression tests: `uv run pytest` (152 fast tests, a few seconds) and `uv run pytest -m system` (42 full-system tests, about 9 minutes, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
 - PostgreSQL uses about 23 MB of its 384 MB cap; Redis about 27 MB of its 64 MB.
 - Every request needs an API key (`Authorization: Bearer gw_...`); keys are made with `docker compose run --rm admin`.
-- Not built yet: audit writing (next in Phase 2, access control).
+- Every call is written to `audit_log`, secrets blanked, in one hash chain; `admin verify-audit` checks it. A write is sent only after its "started" row is saved.
+- Not built yet: idempotency keys (next in Phase 2, access control).
 
 ---
 
@@ -306,7 +307,7 @@ Model APIs only allow letters, digits, underscore, and hyphen in tool names, so 
 About half a gigabyte and 12 inserts a second, which PostgreSQL handles easily. Indexes keep searches fast. For real scale: monthly partitions, a retention period with archiving, and moving audit writes to Kafka.
 
 **How can an append-only audit log be trusted?**
-The gateway's database login can only insert, so even a compromised gateway can't edit or delete rows; the database refuses. Once audit writing is built, each row also stores the previous row's hash, so a change by someone with more access breaks the chain.
+The gateway's database login can only insert, so even a compromised gateway can't edit or delete rows; the database refuses. Each row also stores the previous row's hash, so a change by someone with more access breaks the chain, and `admin verify-audit` names the first broken row.
 
 **How do you test failures like a server crashing?**
 The system tests start a throwaway copy of the whole stack and really restart, stop, and freeze containers while calls go through the gateway, then check what the agent sees. The copy is deleted afterwards, so real data is never touched.
@@ -321,7 +322,7 @@ An API key in the standard `Authorization: Bearer` header on every request. The 
 Agents keep working for up to 5 minutes. The gateway keeps a copy of its settings in memory, refreshed every 30 seconds, and log rows wait in an in-memory queue that's written once the database is back. Past 5 minutes, or 10,000 waiting rows, it fails closed and refuses calls. At startup there's no copy yet, so it waits for the database.
 
 **What would you change for production?**
-- Add the audit log (permissions and rate limits are done).
+- Keep a copy of the audit log's latest hash outside the database (say, daily), so rows cut off the end are caught too.
 - Pin base images by digest, not just tag.
 - Put the notes data in PostgreSQL.
 - Ship logs centrally with redaction.
@@ -470,7 +471,7 @@ Decided one question at a time and built 23 Oct 2026. The gateway started using 
 | `upstreams` | The MCP servers | Name is the tool prefix; the gateway rereads it every 30 seconds (since 27 Oct) |
 | `policies` | Allow/deny per agent, server, and tool (blank: all tools) | Deny beats allow; no rule means safe defaults: read yes, write and delete no |
 | `rate_limits` | Calls per minute for one agent, overall or on one tool (added 13 Dec) | Only overrides; no row means the defaults. Upstream and tool both set or both blank |
-| `audit_log` | Every agent request, including denials and failures | Append-only; secrets blanked; large arguments stored as size plus hash; hash-chain columns for the audit log |
+| `audit_log` | Every agent request, including denials and failures | Append-only; secrets blanked; large arguments stored as size plus hash; each row hashes the one before (since 13 Dec) |
 | `events` | Every change, by a person or detected by the gateway | Append-only; who, what, why, before and after |
 
 - **Why SHA-256 for keys, not bcrypt:** bcrypt is slow on purpose to protect guessable human passwords. API keys are long and random, so they can't be guessed, and a fast hash lets the gateway look a key up on every call.
@@ -557,7 +558,7 @@ Decided one question at a time. The database connection was built 27 Oct (`gatew
 - **Not in the URL** (`?key=`), because URLs end up in logs, history, and proxies. **Not a custom header** (`X-API-Key`), because every tool would have to be told about it.
 - **401 before any MCP work** for a missing, unknown, or revoked key or a disabled agent, with the same message for each, so a caller learns nothing. The answer carries `WWW-Authenticate: Bearer`, as HTTP expects. Only `/health` is open, because Docker's healthcheck calls it and it shows status, not tools.
 - **Plain ASGI middleware** (`gateway/auth.py`), not Starlette's `BaseHTTPMiddleware`, which is known to interfere with streaming responses; MCP streams.
-- **The call handler knows who's calling:** the check puts the key's agent on the request, and the handler reads it from `ctx.request` (checked in the SDK source). Permissions use it, and the audit log will.
+- **The call handler knows who's calling:** the check puts the key's agent on the request, and the handler reads it from `ctx.request` (checked in the SDK source). Permissions and the audit log use it.
 - **Interview line:** "Agents send their key in the standard Authorization: Bearer header. A missing or wrong key gets a 401 before anything else runs, so an unknown caller can't even see the tool list."
 
 ### API keys: what they look like
@@ -600,7 +601,7 @@ Decided one question at a time. The database connection was built 27 Oct (`gatew
 ### Permissions: what an agent sees and hears
 - **A filtered tool list:** each agent's `tools/list` shows only the tools it may call, so a model doesn't waste a turn on a tool it will be refused, and doesn't learn what else sits behind the gateway.
 - **And a check on every call,** because an agent can call a name it guessed or remembered from before a rule changed. The filtered list is the menu; the call check is the lock.
-- **A denied call gets "Unknown tool",** the same answer as a tool that doesn't exist, so an agent can't map what's there by trying names. Same idea as one 401 for every bad key. The real reason ("denied by a rule", "not labelled read-only, and no rule allows it") goes to the gateway's log, and will go to the audit log.
+- **A denied call gets "Unknown tool",** the same answer as a tool that doesn't exist, so an agent can't map what's there by trying names. Same idea as one 401 for every bad key. The real reason ("denied by a rule", "not labelled read-only, and no rule allows it") goes to the gateway's log and the audit log.
 - **Checked right before sending,** with no pause in between, so the upstream's tool list can't change between the check and the call.
 - **A down upstream** has no tool list to check against, so its calls get the usual "unavailable" answer, whatever the rules. Nothing is sent either way.
 - **Interview line:** "The tool list is filtered per agent, but the real enforcement is the check on every call, because a hidden tool can still be called by name. A denied call looks exactly like an unknown tool, so agents can't probe what exists; the reason is logged for the owner."
@@ -700,12 +701,72 @@ Standard choices, approved together:
 - **Tested:** fast tests with a fake Redis (the refusal, the rounding, the hash tag, failing open on errors and on a slow Redis, the restart check, a denied call or a down upstream spending nothing). Full system, against real Redis: 25 calls at once on a 10-a-minute tool limit let exactly 10 through, the rest said how long to wait, another tool was unaffected, and after that wait the bucket had refilled; an overall limit of 3 counted calls to different tools; with Redis stopped, calls went through and `/health` said so, and after it restarted the events showed `redis_down`, `redis_up`, `redis_restarted`, the buckets were full again, and the limit applied again.
 - **Interview line:** "A Lua script reads both buckets, refills them for the time passed using Redis's clock, and takes a token from both or neither. Redis runs it as one step, so 25 simultaneous calls on a limit of 10 let exactly 10 through, which the system test checks against real Redis."
 
+### Audit log: when a call's row is saved (13 Dec)
+- **Read-only tools** (the server marks them `readOnlyHint`): the row goes into the in-memory queue after the call and is written in batches. The agent never waits on the database.
+- **Every other tool** (writes, deletes, unlabelled or unknown): before the call is sent, the gateway saves a short "started" row and waits for PostgreSQL to confirm. The full row follows through the queue. An unknown kind of tool is treated like a write, the same safe default permissions use.
+- **Why:** a change to data is never made without a saved record. A sudden kill can lose the record of a few reads, never of a change. Reads, usually most calls, stay fast.
+- **Options considered:** queue everything (fastest, but a crash can lose the record of a write that happened); wait for every call (safest, but every read pays and nothing works while the database is down); a buffer file on a volume (survives a crash, but needs `fsync` and replay on restart); Redis (no gain: ours saves nothing to disk); Kafka (durable and shared, but about 1 GB of RAM and another service; kept for Later).
+- **Cost:** about 1-3 ms more per write call (an estimate; the Phase 4 load test will measure it). While the database is down, write calls stop at once; reads keep working.
+- **Write-heavy servers:** each write's insert runs in parallel on its own connection. "Started" rows stay out of the hash chain, so they never have to happen one at a time. If they ever became the bottleneck: group commit (one insert for the rows that arrive within a millisecond or two), as PostgreSQL's own write-ahead log does.
+- **A check in the middle of a call** (MCP elicitation, where the server asks the agent a question) is still one call: "started" row before, full row after. The gateway doesn't pass those questions through yet.
+- **Interview line:** "Reads are audited in the background, but anything that isn't read-only is only forwarded after its 'started' row is safely in PostgreSQL. A crash can lose the record of a read, never of a change."
+
+### Audit log: the hash chain (13 Dec)
+- **How:** each row stores `prev_hash` (the row before it) and `row_hash`, a SHA-256 of its own fields plus `prev_hash`. Editing or deleting an old row breaks every hash after it.
+- **Who adds to the chain:** the background writer, one batch at a time. In one transaction it takes a PostgreSQL advisory lock, reads the last row's hash, works out the new rows' hashes, and inserts them. The lock is released when the transaction ends.
+- **Why:** with two gateways running, batches still join one at a time, so there's one chain, not one per gateway. A batch, not a row, takes the lock, so the cost is one lock per batch of up to 500 rows.
+- **Option considered:** one chain per gateway. Simpler, but there are several chains to check, and a gateway's chain can quietly stop.
+- **"Started" rows stay out of the chain,** so writes never wait on the lock (see the previous section).
+- **Going forward:** replicas copy the rows with their hashes, so nothing changes. Partitions (say, one a month) are still one table, one lock, one chain. Sharding breaks a single chain, because one lock across databases would make every write wait: each shard keeps its own chain, and the latest hash of each is saved in one place every so often, so all of them can still be checked.
+- **Interview line:** "The writer takes an advisory lock, reads the last hash, and inserts its batch with each row hashing the one before, all in one transaction, so two gateways still produce one chain. If the database were sharded, I'd keep a chain per shard and periodically record each shard's latest hash."
+
+### Audit log: what counts as a secret (13 Dec)
+- **A value is stored as `[redacted]`** if its field name sounds secret (`password`, `token`, `secret`, `api_key`, `authorization` and similar, in any case or position, like `db_password`), or if the value itself looks like a key: our own `gw_...` keys, `Bearer ...`, or a private key block.
+- **Why:** names catch most secrets cheaply; patterns catch one in an innocent-looking field, like a key pasted into a note.
+- **Option considered:** store no arguments. Safest, but then the log can't show what an agent actually did.
+- **Limit:** a secret with a harmless name and no known shape still gets through. Large values are also stored as size plus hash, so most of what an agent sends isn't kept at all.
+- **Interview line:** "Arguments are redacted by field name and by known key patterns, so a token is blanked whether it's in a field called password or pasted into a note."
+
+### Audit log: the defaults (13 Dec)
+- **Every call gets a full row:** allowed (with its result), denied (with the real reason the agent never hears), rate limited, refused because the gateway can't check or record calls, or refused because its upstream is down. Requests with a bad API key are not audited: they're refused before any MCP work, and logging them would let anyone fill the table.
+- **"Started" rows are in the same table,** with `decision = 'started'` and a `call_id` (a random UUID) that the call's full row repeats. One migration (`20261213000002_audit_started_rows.sql`) added the column and the checks: every full row has both hashes, no "started" row has either, and a "started" row always has a `call_id`.
+- **Text over 1 KB** is stored as `<N bytes, sha256 ...>`, counted in bytes, not characters.
+- **`admin verify-audit`** recomputes every hash, oldest first, and names the first row that doesn't match: "contents were changed" or "doesn't link to the row before it" (a row deleted or inserted). It also lists "started" rows with no full row: calls in flight when the gateway stopped, which may or may not have run.
+- **Data PostgreSQL would refuse is made safe first** (the NUL character, NaN, Infinity), and tool names and reasons are cut at 200 characters. One bad row would otherwise make its whole batch fail on every retry, fill the queue, and shut the gateway (fail closed).
+- **What the chain can't catch:** rows cut off the end (nothing comes after them to break), and a gateway that lies when it writes a row (its login can insert, so it could insert a false row with a correct hash). `verify-audit` prints the latest hash; keeping a copy elsewhere, say daily, catches the first. The second needs the audit written by something other than the gateway (the Kafka audit service in Later).
+- **Interview line:** "Every call gets an audit row, even denials, with the real reason. A verify command recomputes the chain and names the first broken row, and it lists writes that started but never finished, so a crash shows up as 'this may have run' instead of silence."
+
+### Found while testing the audit log: a cold Redis pool let a burst through (13 Dec)
+- **Symptom:** the rate-limit concurrency test failed only when it ran after the new crash test (which kills and restarts the gateway): 25 calls on a limit of 10, and all 25 went through. It passed on its own.
+- **Cause:** a restarted gateway has no open Redis connections, so 25 calls at once each open one. Measured inside the container: a new connection takes 5-25 ms on an idle Mac, an open one under 1 ms. On a busy machine some went past the 0.1-second limit, and the limiter failed open, as designed, but for the very burst it should have stopped.
+- **Fix:** a fixed pool of 10 Redis connections, all opened when the gateway first reaches Redis, and again after an outage or a restart. A call that finds all 10 busy waits for one, within the same 0.1 seconds. No extra load in normal running: the pool is opened only when the state changes.
+- **Why it matters beyond tests:** every deploy restarts the gateway, and the first burst after it would have skipped the limits.
+- **Interview line:** "A test that killed the gateway exposed that a fresh process's first burst opened new Redis connections, slow enough to hit my 0.1-second fail-open timeout. I measured cold versus warm connections, then pre-opened a fixed pool on startup and after every Redis restart."
+
+### Idempotency keys: what the gateway promises (14 Dec)
+- **The limit, stated honestly:** after a timeout only the upstream knows whether the call ran, so no gateway can make every server run a call exactly once.
+- **What works for every server, with no change to it:** the agent may send a key with a write. The gateway remembers the call by agent and key. A retry while the first is still running waits for it and gets the same answer. A retry after it finished gets the saved result, without being sent again. A retry after "may or may not have run" is refused ("check first"), never resent blindly. No key, no change.
+- **Why:** duplicates caused by retries are blocked for every server without guessing; servers we write (notes) can still add full safety later by checking the key themselves.
+- **Options considered:** the gateway retrying by itself for upstreams marked as supporting keys (safe, but only for servers that do the work); the agent retrying with its own key, checked only by the server (the Stripe way, but every server must support it).
+- **Interview line:** "Exactly-once across a timeout is impossible without the server's help, so the gateway does what it can for every server: it deduplicates retries by key, returns the first result, and refuses to resend a call whose outcome is unknown."
+
+### Idempotency keys: where results are kept (14 Dec)
+- **PostgreSQL.** The key goes on the write's "started" row, which the call already waits for, and a unique index on agent plus key lets only one copy through, even across two gateways. Results go in a small new table.
+- **Why:** it survives restarts, and it adds no extra round trip to a write.
+- **Option considered:** Redis. Faster, but ours keeps nothing after a restart, so a retry after one could be sent twice.
+- **Interview line:** "The key rides on the 'started' row the write already waits for, and a unique index lets one copy through, so two gateways can't both send it."
+
+### Idempotency keys: the defaults (14 Dec)
+- **The key travels in the call's `_meta`**, MCP's standard place for extra information about a request, so tool arguments are untouched.
+- **Results are kept for 24 hours**, as Stripe does.
+- **Only calls to tools that aren't read-only use keys.** Reads are always safe to repeat.
+- **The same key with different arguments is refused:** that's a mistake, not a retry.
+
 ---
 
 ## 14. Still to decide
 
 Phase 2, access control. Each will be added here once decided.
 
-- Writing the audit log, including the hash chain and redaction.
-- Crash safety for the audit log: whether a call waits until its audit row is saved before it's forwarded, or rows go to a buffer file on a volume first, so a sudden kill can't lose them.
-- Idempotency keys for the notes server.
+- Nothing open. Next: build idempotency keys (decided 14 Dec, above).
+
