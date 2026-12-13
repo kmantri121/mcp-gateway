@@ -14,6 +14,7 @@ from gateway import server
 from gateway.auth import ApiKey
 from gateway.db import Database
 from gateway.permissions import Permissions, Rule
+from gateway.ratelimits import Buckets, Limit, Limits
 from gateway.upstreams import UpstreamConfig, Upstreams
 
 pytestmark = pytest.mark.anyio
@@ -92,8 +93,8 @@ class FakeClient:
 
 
 @pytest.fixture
-def notes(monkeypatch):
-    """The gateway with one connected notes upstream; returns the fake connection."""
+def notes(monkeypatch, fake_redis):
+    """The gateway with one connected notes upstream and a fake Redis; returns the fake connection."""
     gw = Upstreams([UpstreamConfig("notes", "http://notes/mcp")])
     upstream, client = gw._by_name["notes"], FakeClient()
     upstream.client = client
@@ -102,6 +103,7 @@ def notes(monkeypatch):
     upstream._ready.set()
     monkeypatch.setattr(server, "upstreams", gw)
     monkeypatch.setattr(server, "db", Database())
+    monkeypatch.setattr(server, "buckets", Buckets(client=fake_redis))
     return client
 
 
@@ -147,3 +149,56 @@ async def test_a_call_with_no_caller_is_refused(notes):
     with pytest.raises(MCPError, match="Unknown tool"):
         await server.call_tool(None, CallToolRequestParams(name="notes__search_notes", arguments={}))
     assert notes.calls == []
+
+
+# --- rate limits on the call path ---------------------------------------------------------
+
+async def test_an_allowed_call_takes_tokens_with_its_limits(notes, fake_redis):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    server.db.limits = Limits([Limit(BOT, "notes", "add_note", 5)], default_overall=120, default_per_tool=60)
+    await server.call_tool(as_agent(BOT), CallToolRequestParams(name="notes__add_note", arguments={}))
+    assert fake_redis.calls == [(["rl:{1}", "rl:{1}:notes:add_note"], [120, 5])]
+    assert notes.calls == ["add_note"]
+
+
+async def test_a_limited_call_is_not_sent_and_says_how_long_to_wait(notes, fake_redis, caplog):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    fake_redis.answer = [2, 3500]  # the tool's bucket is empty; a token in 3.5 seconds
+    with caplog.at_level(logging.WARNING):
+        result = await server.call_tool(as_agent(BOT), CallToolRequestParams(name="notes__add_note", arguments={}))
+    # A tool error, so the agent's model reads it; the wait is rounded up.
+    assert result.is_error
+    assert result.content[0].text == "Rate limited: too many calls to notes__add_note. Try again in 4 seconds."
+    assert result.structured_content == {"error": "rate_limited", "limit": "tool", "retry_after_seconds": 4}
+    assert notes.calls == []
+    assert "rate-limited notes__add_note for bot-1 (gw_test0): tool limit, retry in 4s" in caplog.text
+
+
+async def test_the_overall_limit_says_so(notes, fake_redis):
+    set_rules()
+    fake_redis.answer = [1, 900]
+    result = await server.call_tool(as_agent(BOT), CallToolRequestParams(name="notes__search_notes", arguments={}))
+    assert result.content[0].text == "Rate limited: too many calls in total. Try again in 1 second."
+    assert result.structured_content["limit"] == "overall"
+
+
+async def test_a_denied_call_spends_no_token(notes, fake_redis):
+    set_rules()
+    with pytest.raises(MCPError, match="Unknown tool"):
+        await server.call_tool(as_agent(BOT), CallToolRequestParams(name="notes__delete_note", arguments={}))
+    assert fake_redis.calls == []
+
+
+async def test_a_call_to_a_down_upstream_spends_no_token(notes, fake_redis):
+    set_rules()
+    server.upstreams._by_name["notes"].client = None  # down: the call is never sent
+    result = await server.call_tool(as_agent(BOT), CallToolRequestParams(name="notes__search_notes", arguments={}))
+    assert result.is_error and "unavailable" in result.content[0].text
+    assert fake_redis.calls == []
+
+
+async def test_redis_down_lets_the_call_through(notes, fake_redis):
+    set_rules()
+    fake_redis.error = ConnectionError("Connection refused")
+    result = await server.call_tool(as_agent(BOT), CallToolRequestParams(name="notes__search_notes", arguments={}))
+    assert not result.is_error and notes.calls == ["search_notes"]

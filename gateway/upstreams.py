@@ -12,7 +12,7 @@ apply() starts new upstreams and stops removed or disabled ones, without a resta
 
 import logging
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 
 import anyio
@@ -45,6 +45,9 @@ class UpstreamConfig:
 OnChange = Callable[[str, str, str | None], None]
 # Called with (upstream name, the upstream's own Tool): may this caller use it?
 Allowed = Callable[[str, Tool], bool]
+# Runs after the permission check, right before a call is sent. A result means "don't send it,
+# answer with this instead" (the rate limiter, in gateway/server.py).
+BeforeSend = Callable[[str, str], Awaitable[CallToolResult | None]]
 
 
 class UpstreamUnavailable(Exception):
@@ -258,7 +261,8 @@ class Upstreams:
                 merged.append(tool.model_copy(update={"name": name}))
         return merged
 
-    async def call_tool(self, name: str, arguments: dict, allowed: Allowed | None = None) -> CallToolResult:
+    async def call_tool(self, name: str, arguments: dict, allowed: Allowed | None = None,
+                        before_send: BeforeSend | None = None) -> CallToolResult:
         upstream_name, _, tool_name = name.partition(SEPARATOR)
         upstream = self._by_name.get(upstream_name)
         if upstream is None or not tool_name:
@@ -270,6 +274,8 @@ class Upstreams:
             tool = upstream.tools.get(tool_name)
             if tool is None or (allowed is not None and not allowed(upstream.name, tool)):
                 raise MCPError(code=INVALID_PARAMS, message=f"Unknown tool: {name}")
+            if before_send is not None and (answer := await before_send(upstream.name, tool_name)):
+                return answer
         try:
             return await upstream.call_tool(tool_name, arguments)
         except (UpstreamUnavailable, OutcomeUnknown) as exc:

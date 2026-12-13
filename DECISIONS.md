@@ -18,7 +18,7 @@ Last updated: 5 Dec 2026 (the log queue is flushed on shutdown).
 10. [Gateway: connecting to upstreams](#10-gateway-connecting-to-upstreams)
 11. [Database](#11-database)
 12. [Regression tests](#12-regression-tests)
-13. [Week 2: database, API keys, permissions, and rate limits](#13-week-2-database-api-keys-permissions-and-rate-limits)
+13. [Access control: database, API keys, permissions, and rate limits](#13-access-control-database-api-keys-permissions-and-rate-limits)
 14. [Still to decide](#14-still-to-decide)
 
 ---
@@ -62,19 +62,21 @@ Your Mac
                               allowed directory: volume exports
 
   container "postgres"   PostgreSQL 18, no published port, volume pgdata
-                         6 tables; the gateway reads its upstream list here
-                         and records upstreams going down and up
+                         7 tables; the gateway reads its settings here
+                         (upstreams, keys, rules, rate limits) and records changes
+  container "redis"      Redis 8.12, no published port, memory only
+                         the rate-limit buckets, taken by one Lua script per call
   container "migrate"    dbmate: runs pending migrations, then exits
 ```
 
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
-- All four containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB).
+- All five containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB; Redis 64 MB).
 - The gateway checks both upstreams every 10 seconds by asking for their tool list (a ping until 6 Dec; see section 13).
-- Regression tests: `uv run pytest` (96 fast tests, a few seconds) and `uv run pytest -m system` (34 full-system tests, about 6 minutes, on a throwaway copy of the stack).
+- Regression tests: `uv run pytest` (107 fast tests, a few seconds) and `uv run pytest -m system` (37 full-system tests, about 7 minutes, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
-- PostgreSQL uses about 23 MB of its 384 MB cap.
+- PostgreSQL uses about 23 MB of its 384 MB cap; Redis about 27 MB of its 64 MB.
 - Every request needs an API key (`Authorization: Bearer gw_...`); keys are made with `docker compose run --rm admin`.
-- Not built yet: permissions, rate limits, audit writing (week 2).
+- Not built yet: audit writing (next in Phase 2, access control).
 
 ---
 
@@ -304,7 +306,7 @@ Model APIs only allow letters, digits, underscore, and hyphen in tool names, so 
 About half a gigabyte and 12 inserts a second, which PostgreSQL handles easily. Indexes keep searches fast. For real scale: monthly partitions, a retention period with archiving, and moving audit writes to Kafka.
 
 **How can an append-only audit log be trusted?**
-The gateway's database login can only insert, so even a compromised gateway can't edit or delete rows; the database refuses. In week 2 each row also stores the previous row's hash, so a change by someone with more access breaks the chain.
+The gateway's database login can only insert, so even a compromised gateway can't edit or delete rows; the database refuses. Once audit writing is built, each row also stores the previous row's hash, so a change by someone with more access breaks the chain.
 
 **How do you test failures like a server crashing?**
 The system tests start a throwaway copy of the whole stack and really restart, stop, and freeze containers while calls go through the gateway, then check what the agent sees. The copy is deleted afterwards, so real data is never touched.
@@ -319,7 +321,7 @@ An API key in the standard `Authorization: Bearer` header on every request. The 
 Agents keep working for up to 5 minutes. The gateway keeps a copy of its settings in memory, refreshed every 30 seconds, and log rows wait in an in-memory queue that's written once the database is back. Past 5 minutes, or 10,000 waiting rows, it fails closed and refuses calls. At startup there's no copy yet, so it waits for the database.
 
 **What would you change for production?**
-- Add permissions, rate limits, and the audit log (week 2).
+- Add the audit log (permissions and rate limits are done).
 - Pin base images by digest, not just tag.
 - Put the notes data in PostgreSQL.
 - Ship logs centrally with redaction.
@@ -392,10 +394,10 @@ Approved and built 22 Oct 2026. Covers the connections, the tool names, and how 
 - **To verify when built:** that the Filesystem server really answers an expired session with a clear "unknown session" error. Let a session expire on purpose and check.
 - **Say it:** *"Retry only when the server told you it didn't do it; any other failure means maybe it happened."*
 
-### Later: idempotency keys (week 2)
+### Later: idempotency keys (Phase 2)
 - The real fix for "maybe it happened" is an order number per call, the way Stripe's API handles retries. The gateway sends a unique key; the notes server saves "this key is done" in the same atomic write as the change, and answers a repeat with the first result.
 - It only works on servers that cooperate. Notes can; the third-party Filesystem server can't, so its calls are never retried blindly.
-- **Why not now:** week 1 is about passing calls through. Week 2 covers reliability (timeouts, audit), where this fits. Added to PLAN.md.
+- **Why not now:** Phase 1 is about passing calls through. Phase 2 covers control and reliability (timeouts, audit), where this fits. Added to PLAN.md.
 - **Not a real transaction:** MCP servers can't commit or roll back together with the gateway. The key gives the part that matters: do it at most once, even if asked twice.
 
 ### Tool names in the merged list
@@ -439,7 +441,7 @@ Approved and built 22 Oct 2026. Covers the connections, the tool names, and how 
 
 ## 11. Database
 
-Decided one question at a time and built 23 Oct 2026. The gateway starts using it in week 2.
+Decided one question at a time and built 23 Oct 2026. The gateway started using it in Phase 2 (27 Oct).
 
 ### Running PostgreSQL
 | Choice | Why | Say it in an interview |
@@ -468,14 +470,14 @@ Decided one question at a time and built 23 Oct 2026. The gateway starts using i
 | `upstreams` | The MCP servers | Name is the tool prefix; the gateway rereads it every 30 seconds (since 27 Oct) |
 | `policies` | Allow/deny per agent, server, and tool (blank: all tools) | Deny beats allow; no rule means safe defaults: read yes, write and delete no |
 | `rate_limits` | Calls per minute for one agent, overall or on one tool (added 13 Dec) | Only overrides; no row means the defaults. Upstream and tool both set or both blank |
-| `audit_log` | Every agent request, including denials and failures | Append-only; secrets blanked; large arguments stored as size plus hash; hash-chain columns for week 2 |
+| `audit_log` | Every agent request, including denials and failures | Append-only; secrets blanked; large arguments stored as size plus hash; hash-chain columns for the audit log |
 | `events` | Every change, by a person or detected by the gateway | Append-only; who, what, why, before and after |
 
 - **Why SHA-256 for keys, not bcrypt:** bcrypt is slow on purpose to protect guessable human passwords. API keys are long and random, so they can't be guessed, and a fast hash lets the gateway look a key up on every call.
 - **Current state vs history:** `disabled_at` answers "is it blocked now?" quickly; the `events` table keeps every change, so nothing is overwritten.
 - **One events table, not two:** changes made by people and outages the gateway detects are both "something changed", told apart by the `actor` column. Only changes are recorded, not every reconnect attempt.
 - **The audit log records what was done, not the data.** A `write_file` call's argument *is* the file; storing it would duplicate the file and possibly private text. Large values become `<1048576 bytes, sha256 a91f...>`, which proves what was written without keeping it.
-- **At a million calls:** about 0.5 GB and 12 inserts a second, which PostgreSQL handles easily. Built now: indexes on time and on agent + time. The scale path, documented but not built: monthly partitions, a retention period with archiving, and Kafka for audit writes (already in the plan). Trade-off for week 2: the hash chain forces one-at-a-time inserts, so at much larger scale you'd chain per day or per batch.
+- **At a million calls:** about 0.5 GB and 12 inserts a second, which PostgreSQL handles easily. Built now: indexes on time and on agent + time. The scale path, documented but not built: monthly partitions, a retention period with archiving, and Kafka for audit writes (already in the plan). Trade-off for the audit log: the hash chain forces one-at-a-time inserts, so at much larger scale you'd chain per day or per batch.
 - **The database enforces the rules too:** unique names, allow/deny only, no `__` in server names, http(s) URLs only, one "all tools" rule per agent and server (`UNIQUE NULLS NOT DISTINCT`), and no "denied" row with a result.
 
 ### Test results
@@ -488,7 +490,7 @@ Decided one question at a time and built 23 Oct 2026. The gateway starts using i
 
 ## 12. Regression tests
 
-Added 23 Oct 2026, before week 2, so new work can't quietly break what already works.
+Added 23 Oct 2026, before Phase 2, so new work can't quietly break what already works.
 
 | Choice | Why | Say it in an interview |
 |---|---|---|
@@ -510,7 +512,7 @@ Added 23 Oct 2026, before week 2, so new work can't quietly break what already w
 
 ---
 
-## 13. Week 2: database, API keys, permissions, and rate limits
+## 13. Access control: database, API keys, permissions, and rate limits
 
 Decided one question at a time. The database connection was built 27 Oct (`gateway/db.py`), API keys 28 Oct (`gateway/auth.py`, `gateway/admin.py`), permissions 5 Dec (`gateway/permissions.py`).
 
@@ -617,7 +619,7 @@ Decided one question at a time. The database connection was built 27 Oct (`gatew
 ### Found while testing permissions
 - **The admin image was never rebuilt.** It's in the `tools` profile, so `docker compose up --build` skips it. The system tests had been running admin from a stale image without noticing, because the admin code hadn't changed. They now build it explicitly. Day to day the same applies: after changing admin code, run `docker compose build admin`.
 - **OrbStack loses the port forward** when a new gateway container takes the IP address another container has just freed (seen with its Docker 29.4 engine). The startup-with-fs-down test therefore asks the gateway's health from inside its container, and the tests after it use only the database.
-- **The health-check ping is gone from the protocol.** The MCP spec version dated 2026-07-28 removed `ping`, and the notes server answers it with `404 Method not found`. So every 10 seconds the gateway dropped a healthy connection and reconnected. It had been happening since week 1 and went unnoticed, because the reconnect takes milliseconds. Fixed 6 Dec (next section).
+- **The health-check ping is gone from the protocol.** The MCP spec version dated 2026-07-28 removed `ping`, and the notes server answers it with `404 Method not found`. So every 10 seconds the gateway dropped a healthy connection and reconnected. It had been happening since Phase 1 and went unnoticed, because the reconnect takes milliseconds. Fixed 6 Dec (next section).
 
 ### Health check: ask for the tool list, not ping (6 Dec)
 - **What we found:** our two upstreams speak different protocol versions. Notes (new SDK) agrees to 2026-07-28, where `ping` is gone but `server/discover` works. The Filesystem server (behind Supergateway) agrees to 2025-11-25, where `ping` works but `discover` doesn't. Tested from inside the gateway's container, twice each.
@@ -652,13 +654,58 @@ Decided one question at a time. The database connection was built 27 Oct (`gatew
 - **Tested:** fast tests for which limit applies (defaults, an override touching only its own bucket, another agent, the same tool name on another upstream), the env settings, and the command's parsing. Full system: changes recorded with before and after; the database refuses a second overall limit and a half (upstream without tool) limit; the gateway's own login loads the table.
 - **Interview line:** "Defaults from config, overrides per agent in Postgres, loaded with the rest of the settings so they change without a restart. A unique constraint with NULLS NOT DISTINCT makes a duplicate limit impossible at the database level."
 
+### Rate limits: what a limited agent sees (13 Dec)
+- **A tool error result** (`isError: true`), not a protocol error: `Rate limited: too many calls to notes__add_note. Try again in 4 seconds.` The same facts go in the structured content too, `{"error": "rate_limited", "retry_after_seconds": 4}`, so code can read them without parsing text.
+- **Why:** the MCP spec puts errors the model should react to in the tool result. The agent is a model; if it sees the exact wait, it can wait or do something else. A protocol error is often handled by the client app and never reaches the model, which may then retry at once.
+- **The wait is exact,** worked out from the tokens missing and the refill rate, and rounded up to whole seconds.
+- **Not a protocol error:** that's for "this tool doesn't exist", and for denials, where hiding the tool is the point. Here the agent should understand and adapt. **Not HTTP 429:** one HTTP connection carries the whole MCP session, and many clients read a 429 as "server down", not "slow down on this one tool".
+- **Interview line:** "A limited call gets a tool error result that says which limit was hit and exactly how many seconds to wait, as text for the model and structured data for code. A protocol error would often never reach the model."
+
+### Rate limits: when Redis is down (13 Dec)
+- **Fail open:** each check gets 0.1 seconds. If Redis is down or slow, the call goes ahead unlimited, the gateway logs a warning, and `/health` shows Redis as down.
+- **Why:** the limiter protects the gateway; it isn't the gateway's job. Blocking every call would turn a Redis outage into a full outage. Permissions still apply, since they don't use Redis.
+- **Not the same as the database rule, on purpose:** a stale database copy can let a revoked key keep working, a security risk, so that fails closed. Redis down only means an agent can go over its speed limit for a while.
+- **The short timeout matters as much as the choice:** a slow Redis is worse than a dead one, because every call would wait on it.
+- **Not fail closed:** Redis would become a single point of failure for every agent; worth it only where extra calls cost real money or security, like payments or logins. **Not a rough per-gateway limit in memory meanwhile:** a second limiter to build and test, inexact across several gateways.
+- **Interview line:** "Fail open with a short timeout. The limiter protects the gateway, so its outage shouldn't become the gateway's outage. A stale key list is a security risk; a missing speed limit isn't."
+
+### Redis: no saving to disk (13 Dec)
+- **Memory only:** no snapshots, no append-only file, no volume. Redis runs with a read-only filesystem like the other containers.
+- **Why:** buckets are short-lived; idle ones expire after their refill time anyway. After a restart every bucket comes back full, which is what an agent quiet for a minute gets too.
+- **Cost:** right after a Redis restart, every agent may burst up to its full limit once. The restart is logged, so such a burst can be explained.
+- **Not saving to disk:** that's for data you can't lose (sessions, queues). Here it would add disk writes and a volume to protect counters that refill in a minute.
+- **Interview line:** "No persistence. A lost bucket comes back full, the same as an idle agent's, so persistence would cost disk writes and a volume for nothing."
+
+### Redis: noticing a restart (13 Dec)
+- **Every 10 seconds the gateway reads Redis's `run_id`** (`INFO server`), a random ID that's new each time Redis starts. If it changed, the gateway logs `redis: restarted, rate-limit buckets reset to full` and writes a `redis_restarted` event. No answer: `redis: down` in the log, the events table, and `/health`; the next answer: `redis: back up`.
+- **Why the ID:** it catches every restart, even one that finishes between two checks, which is the usual case in Docker. Watching only for errors misses those. Watching uptime go down also works, but "the ID changed" is simpler to explain and harder to get wrong.
+- **Cost:** 0.1 requests a second and 1-2 KB each, about a hundredth of the per-call limit checks at a modest 10 calls a second. The upstream health checks already do the same every 10 seconds with bigger answers.
+- **Interview line:** "Every 10 seconds the gateway reads Redis's run_id, which is new on every start. If it changed, all buckets reset to full, so I log it and write an event. Even a one-second restart is caught."
+
+### Redis and the call path: the defaults (13 Dec)
+Standard choices, approved together:
+- **Redis 8.12, the official Alpine image,** hardened like the other containers: non-root (uid 999), read-only filesystem, no Linux capabilities, 64 MB memory cap (it uses about 27 MB), no published port. Valkey would run the same commands and scripts unchanged.
+- **A password from `.env`,** passed in on stdin (`redis-server -` reads settings from it), because command-line arguments are visible to anyone who runs `ps`.
+- **32 MB of data, least recently used bucket dropped when full.** That holds well over 100,000 buckets, and a dropped bucket just comes back full.
+- **Order:** API key, then permissions, then the rate limit, then send. A denied call never spends a token, and neither does a call to a down upstream, which is never sent. **Only tool calls count;** listing tools is free.
+- **A token is spent when the call is sent,** even if the upstream then fails; otherwise an agent could hammer a broken upstream for free.
+- **Key names:** `rl:{7}` (agent 7 overall) and `rl:{7}:notes:add_note`. `{7}` is a hash tag: if Redis is ever split across servers (Redis Cluster), both of an agent's keys stay on one server, which a two-key script needs.
+- **The client:** redis-py, with a 0.1-second timeout and no automatic retries (its defaults are 5 seconds and three retries).
+
+### Rate limits: how the script works (13 Dec)
+- **One Lua script, two buckets, one round trip.** For each bucket it reads the tokens and when they were counted, adds what was earned since (lazy refill: nothing runs between calls), and caps it at the limit. If both have a whole token, it takes one from each; if not, it takes nothing and returns which bucket is empty and how many milliseconds until it has a token.
+- **Redis's clock** (`TIME`), so gateways whose clocks differ still agree, and the elapsed time is never counted as negative.
+- **Each bucket expires 60 seconds after its last use,** the time any bucket takes to refill completely, so an expired bucket and a new full one are the same.
+- **The script is sent once and then called by its hash;** if Redis restarted and lost it, redis-py sends it again.
+- **Tested:** fast tests with a fake Redis (the refusal, the rounding, the hash tag, failing open on errors and on a slow Redis, the restart check, a denied call or a down upstream spending nothing). Full system, against real Redis: 25 calls at once on a 10-a-minute tool limit let exactly 10 through, the rest said how long to wait, another tool was unaffected, and after that wait the bucket had refilled; an overall limit of 3 counted calls to different tools; with Redis stopped, calls went through and `/health` said so, and after it restarted the events showed `redis_down`, `redis_up`, `redis_restarted`, the buckets were full again, and the limit applied again.
+- **Interview line:** "A Lua script reads both buckets, refills them for the time passed using Redis's clock, and takes a token from both or neither. Redis runs it as one step, so 25 simultaneous calls on a limit of 10 let exactly 10 through, which the system test checks against real Redis."
+
 ---
 
 ## 14. Still to decide
 
-Week 2: control. Each will be added here once decided.
+Phase 2, access control. Each will be added here once decided.
 
-- Rate limiting in Redis: what a limited agent is told, what happens when Redis is down, and how Redis is run.
 - Writing the audit log, including the hash chain and redaction.
 - Crash safety for the audit log: whether a call waits until its audit row is saved before it's forwarded, or rows go to a buffer file on a volume first, so a sudden kill can't lose them.
 - Idempotency keys for the notes server.

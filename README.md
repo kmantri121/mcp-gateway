@@ -4,15 +4,16 @@ A gateway that sits between AI agents and the MCP servers they use, so every too
 
 ## Status
 
-Week 1 is complete. The gateway routes agents' calls to both upstream MCP servers, and a regression suite guards all of it. Week 2 so far: settings in PostgreSQL, API keys, per-agent permissions, and rate-limit settings. Enforcing the rate limits in Redis is in progress; auditing is next.
+Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstream MCP servers, and a regression suite guards all of it. Phase 2 (access control) so far: settings in PostgreSQL, API keys, per-agent permissions, and rate limits in Redis. The audit log is next. See the timeline in [PLAN.md](PLAN.md).
 
 | Component | State |
 | --- | --- |
-| Gateway (`gateway/`) | Running in Docker: API key on every request, per-agent permissions, one merged tool list, routing by prefix, reconnects to upstreams, reads its upstream list from PostgreSQL |
+| Gateway (`gateway/`) | Running in Docker: API key on every request, per-agent permissions, per-agent rate limits, one merged tool list, routing by prefix, reconnects to upstreams, reads its upstream list from PostgreSQL |
 | Notes MCP server (`servers/notes`) | Running in Docker, notes saved to a volume, reachable only through the gateway |
 | Filesystem MCP server (`servers/filesystem`) | Running in Docker behind Supergateway, limited to an `exports` volume, reachable only through the gateway |
 | PostgreSQL (`db/`) | Running in Docker; the gateway reads its upstream list from it and records upstreams going down and up |
-| Tests (`tests/`) | 66 fast tests and 27 full-system tests, all passing |
+| Redis | Running in Docker, memory only; holds the rate-limit buckets |
+| Tests (`tests/`) | 107 fast tests and 37 full-system tests, all passing |
 
 ## Requirements
 
@@ -21,11 +22,11 @@ Week 1 is complete. The gateway routes agents' calls to both upstream MCP server
 
 ## Run it
 
-First time only, create `.env` with two database passwords (it's git-ignored):
+First time only, create `.env` with the two database passwords and the Redis password (it's git-ignored):
 
 ```bash
 cp .env.example .env
-# then replace both "change-me" values, e.g. with: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+# then replace every "change-me" value, e.g. with: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
 Then:
@@ -67,7 +68,7 @@ Each agent's tool list shows only what it may call, and a denied call gets the s
 
 ### Rate limits
 
-Every call will take a token from two buckets: the agent's overall bucket and its bucket for that tool. A limit is calls per minute; the bucket holds that many and refills at that rate. The defaults are 120 a minute overall and 60 per tool (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_TOOL_PER_MINUTE`). Overrides for one agent:
+Every call takes a token from two buckets: the agent's overall bucket and its bucket for that tool. A limit is calls per minute; the bucket holds that many and refills at that rate. The defaults are 120 a minute overall and 60 per tool (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_TOOL_PER_MINUTE`). Overrides for one agent:
 
 ```bash
 docker compose run --rm admin limit research-bot 30/min                 # overall
@@ -76,9 +77,15 @@ docker compose run --rm admin remove-limit research-bot notes add_note
 docker compose run --rm admin list-limits
 ```
 
-The limits are stored and loaded now; the buckets that enforce them (Redis, with a Lua script) are being built.
+The buckets live in Redis. One Lua script takes a token from both or neither, and Redis runs it as a single step, so calls arriving at the same moment can't slip past the limit. Only calls that pass the permission check and are actually sent spend a token.
 
-`GET http://localhost:8000/health` shows whether each upstream is connected, for example `{"status": "ok", "upstreams": {"notes": "up", "fs": "up"}, "database": {"status": "up", "settings_age_seconds": 12, "queued_rows": 0}}`.
+A limited call gets a tool error the agent's model can read: `Rate limited: too many calls to notes__add_note. Try again in 4 seconds.` (also as data: `{"error": "rate_limited", "limit": "tool", "retry_after_seconds": 4}`).
+
+If Redis is down or takes more than 0.1 seconds, calls go through without limits (fail open); the gateway logs it, records an event, and shows it in `/health`. A Redis restart (all buckets back to full) is logged too.
+
+Already running the stack from before rate limits? Add `REDIS_PASSWORD` to your `.env` first (see `.env.example`).
+
+`GET http://localhost:8000/health` shows whether each upstream is connected, for example `{"status": "ok", "upstreams": {"notes": "up", "fs": "up"}, "database": {"status": "up", "settings_age_seconds": 12, "queued_rows": 0}, "redis": "up"}`.
 
 - `docker compose down` stops everything and keeps saved notes and exported files.
 - `docker compose down -v` also deletes them, and the database (the `notes-data`, `exports`, and `pgdata` volumes).
@@ -112,7 +119,7 @@ npx @modelcontextprotocol/inspector --cli http://localhost:8000/mcp --transport 
 - **Retries.** A call is retried once, after reconnecting, only when the upstream said it never ran it (an expired session). After a timeout or a dropped connection it's reported as "may or may not have run", and not retried.
 - **Timeouts.** Each forwarded call gets 30 seconds.
 - **Roots** are never offered to upstreams, so no agent can change which folders the Filesystem server may use.
-- **No authentication yet** (week 2); the gateway is reachable only from this Mac.
+- **Access:** every request needs an API key, each call is checked against the agent's permissions and rate limits (see below), and the gateway is reachable only from this Mac.
 
 ## Notes MCP server
 
@@ -170,7 +177,7 @@ docker compose exec postgres psql -U migrator -d gateway
 
 ```bash
 uv run pytest            # fast tests: a few seconds, no Docker
-uv run pytest -m system  # full-system tests: about 6 minutes
+uv run pytest -m system  # full-system tests: about 7 minutes
 ```
 
 - **Fast tests** (`tests/test_*.py`) check each piece on its own: the notes server (run in-process with a temporary file), tool naming, routing, the retry, timeout, and health-check rules, adding and removing upstreams while running (with a fake upstream connection), the database layer's copy, queue, and fail-closed limits (with a fake connection pool), the API-key check and key format, the permission rules and how the gateway applies them, and which rate limit applies and how the admin command reads it.
@@ -190,7 +197,7 @@ gateway/upstreams.py                 Connections to upstreams: reconnects, retri
 gateway/db.py                        PostgreSQL: settings copy, log-row queue, fail-closed limits
 gateway/auth.py                      API keys: the format, and the check in front of /mcp
 gateway/permissions.py               Permission rules: which agent may use which tool
-gateway/ratelimits.py                Rate limits: which limit applies to an agent and tool
+gateway/ratelimits.py                Rate limits: which limit applies, and the token buckets in Redis (Lua)
 gateway/admin.py                     Admin command: agents, keys, permission rules, and rate limits
 gateway/Dockerfile                   Two-stage image, like the notes server's
 servers/notes/server.py              Notes MCP server
@@ -201,10 +208,10 @@ servers/filesystem/Dockerfile        Node image that runs Supergateway in front 
 db/migrations/                       Numbered SQL migrations, one per table, run by dbmate
 db/schema.sql                        The full current schema, written by dbmate after each run
 db/init/01-gateway-login.sh          Creates the gateway's database login on first start
-.env.example                         Template for .env (the database passwords)
+.env.example                         Template for .env (the database and Redis passwords)
 tests/                               Fast tests; tests/system/ has the full-system tests
 pyproject.toml, uv.lock              One locked set of Python dependencies for the whole repo
-PLAN.md                              The 4-week plan and progress
+PLAN.md                              The plan: phases, timeline, and progress
 DECISIONS.md                         Every design decision, its trade-offs, and interview notes
 ```
 

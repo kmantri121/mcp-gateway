@@ -16,12 +16,24 @@ A gateway that sits between AI agents and the MCP servers they use, so every too
 - Python 3.12, managed with uv
 - MCP Python SDK (pinned to one exact version) and FastAPI
 - PostgreSQL: agents, API key hashes, upstream servers, policies, audit log
-- Redis: rate-limit counters and permission cache
+- Redis: rate-limit buckets
 - Docker Compose for local development
 - GitHub Actions for CI, GitHub Container Registry for images
 - One AWS EC2 instance for the deployed version
 
-## Week 1: gateway core
+## Timeline
+
+Phases run in order; each item gets its date when it's done.
+
+| Phase | What it delivers | Status |
+| --- | --- | --- |
+| 1. Gateway core | Two upstreams in Docker, the gateway routing between them, the database schema | Done 23 Oct |
+| 2. Access control | Settings in PostgreSQL, API keys, permissions, rate limits, audit log, idempotency keys | In progress |
+| 3. Testing and CI | Unit, integration, and concurrency tests; GitHub Actions | Partly done early |
+| 4. Deploy and measure | EC2 with HTTPS, a k6 load test, the final README | Not started |
+| Later | Kafka audit service, Kubernetes, OAuth | Not started |
+
+## Phase 1: Gateway core
 
 - [x] Setup: public repo with MIT license, `.env` in `.gitignore`, secret scanning with push protection, MCP SDK pinned to one version
   - [x] MIT license, `.env` in `.gitignore`, `mcp==2.3.0` pinned (5 Oct)
@@ -41,34 +53,36 @@ A gateway that sits between AI agents and the MCP servers they use, so every too
 
 Design questions: Why prefix tool names by server? What should listing tools return if one upstream is down? Why store only hashes of API keys?
 
-## Week 2: control
+## Phase 2: Access control
 
 - [x] The gateway reads its settings from PostgreSQL (asyncpg, a pool of 5). Upstreams moved out of the TOML file into the database, reread every 30 seconds with no restart. Short database outages are ridden out on an in-memory copy and a write queue; past 5 minutes or 10,000 queued rows it fails closed (27 Oct)
 - [x] API-key authentication on every request: `Authorization: Bearer gw_...`, checked against an in-memory copy of key hashes (refreshed every 30 seconds); keys created, listed, and revoked with an admin command that records who did it (28 Oct)
 - [x] The log queue is flushed on shutdown: the writer finishes its batch, then writes what's left within 5 seconds; requests still in progress get at most 3 seconds first, inside Docker's 10-second stop window (5 Dec)
 - [x] Per-agent allow and deny rules for each tool, stored in PostgreSQL and checked against the gateway's in-memory copy (refreshed every 30 seconds, like the keys; Redis dropped here, see DECISIONS.md). No rule: read-only tools allowed, everything else denied; deny beats allow. Each agent's tool list is filtered, and a denied call looks like an unknown tool. Rules are changed with the admin command (5 Dec)
-- [x] Upstream health check fixed: `tools/list` every 10 seconds instead of `ping`, which the 2026-07-28 MCP protocol removed (the notes server had been reconnecting every 10 seconds since week 1); the answer also keeps each tool's labels current (6 Dec)
-- [ ] Token-bucket rate limiting per agent and per tool in Redis, made atomic with a Lua script so simultaneous calls cannot slip past the limit
+- [x] Upstream health check fixed: `tools/list` every 10 seconds instead of `ping`, which the 2026-07-28 MCP protocol removed (the notes server had been reconnecting every 10 seconds since Phase 1); the answer also keeps each tool's labels current (6 Dec)
+- [x] Token-bucket rate limiting per agent and per tool in Redis, made atomic with a Lua script so simultaneous calls cannot slip past the limit
   - [x] The limits: two buckets per call (agent overall, agent on one tool), in calls per minute; defaults 120 and 60; per-agent overrides in a `rate_limits` table, loaded with the other settings and changed with the admin command (13 Dec)
-  - [ ] The buckets in Redis, and refusing calls over the limit
+  - [x] The buckets in Redis 8: one Lua script takes from both or neither; a limited call gets a tool error with the exact wait; Redis down means calls go through (fail open), and outages and restarts are logged (13 Dec)
 - [ ] An audit row for every call (agent, tool, decision, status, latency), with secrets in arguments redacted and each row storing a hash of the previous row so tampering is detectable
 - [x] Timeouts on every upstream call, so one slow server cannot hang an agent
-  - [x] Done in week 1 (22 Oct): the gateway's own 30-second timer on every forwarded call; tested with a frozen server, which gave up after 30.03 s
+  - [x] Done in Phase 1 (22 Oct): the gateway's own 30-second timer on every forwarded call; tested with a frozen server, which gave up after 30.03 s
 - [ ] Idempotency keys for the notes server: the gateway gives each call a unique key, and the notes server saves "key done" in the same atomic write as the change, so a retry after an unknown outcome returns the first result instead of acting twice (the Filesystem server can't do this, so its calls are never retried blindly)
 
 Design questions: What goes wrong if the rate limiter is not atomic? How do cached permissions stay fresh? What does the hash chain catch, and what can it not protect against?
 
-## Week 3: tests and CI
+## Phase 3: Testing and CI
 
-- [ ] Unit tests for the policy checks and the rate limiter
+- [x] Unit tests for the policy checks and the rate limiter
+  - [x] Done with each feature: permissions (5 Dec), rate limits with a fake Redis (13 Dec)
 - [x] An integration test that starts the Compose stack and makes real MCP calls through the gateway
   - [x] Done early as a regression suite (23 Oct): 55 fast tests and 19 full-system tests against a throwaway copy of the stack; found and fixed a reused-id bug and a gap in noticing dead upstreams
-- [ ] A concurrency test that fires many simultaneous calls at an agent with a small limit and checks that exactly the allowed number succeed
+- [x] A concurrency test that fires many simultaneous calls at an agent with a small limit and checks that exactly the allowed number succeed
+  - [x] Done with rate limits (13 Dec): 25 calls at once on a limit of 10, exactly 10 through, against real Redis
 - [ ] GitHub Actions: run all tests on every pull request; on merge to main, build the image for `linux/amd64` and `linux/arm64` with `docker buildx` and push it to GitHub Container Registry
 
 Design questions: Why test the limiter under real concurrency instead of in sequence? What runs on a pull request versus on main? How is a bad image rolled back?
 
-## Week 4: deploy and measure
+## Phase 4: Deploy and measure
 
 - [ ] AWS budget alert first, then one free-tier EC2 instance running the Compose stack
 - [ ] HTTPS through Caddy with a free DuckDNS subdomain; only port 443 open; secrets in a `.env` file on the server, never in the repo
@@ -78,9 +92,9 @@ Design questions: Why test the limiter under real concurrency instead of in sequ
 
 Design questions: How is the deployment secured? What dominates the gateway's latency? Do rate limits still hold with two gateway copies? (They should, because the counters live in Redis.)
 
-## If behind schedule
+## If short on time
 
-Cut in this order: the demo video, then the hash chain (keep a plain audit log), then the Redis permission cache (read rules from PostgreSQL), then the public deployment (demo locally). Never cut the rate limiter, the concurrency test, or CI, and never expose the gateway without HTTPS.
+Cut in this order: the demo video, then the hash chain (keep a plain audit log), then the public deployment (demo locally). (The Redis permission cache was already dropped: rules are read from PostgreSQL.) Never cut the rate limiter, the concurrency test, or CI, and never expose the gateway without HTTPS.
 
 ## Rules for this project
 

@@ -275,6 +275,9 @@ class Database:
     def on_upstream_change(self, name: str, state: str, reason: str | None) -> None:
         self.record(Event(f"upstream_{state}", "upstream", name, reason, at=time.time()))
 
+    def on_redis_change(self, state: str, reason: str | None) -> None:
+        self.record(Event(f"redis_{state}", "redis", "redis", reason, at=time.time()))
+
     def settings_age(self) -> float | None:
         return None if self._loaded_at is None else time.monotonic() - self._loaded_at
 

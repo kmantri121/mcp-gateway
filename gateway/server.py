@@ -7,7 +7,8 @@ the tools aren't Python functions here: they're only known at runtime, from the 
 The list of upstreams comes from PostgreSQL (see gateway/db.py). At startup the gateway waits
 for the database; after that it rides out short outages on its in-memory copy.
 
-Each agent sees and can call only the tools its permissions allow (gateway/permissions.py).
+Each agent sees and can call only the tools its permissions allow (gateway/permissions.py),
+and each call it's allowed is then checked against its rate limits (gateway/ratelimits.py).
 """
 
 import logging
@@ -26,6 +27,7 @@ from starlette.routing import Route
 
 from gateway.auth import ApiKey, RequireApiKey
 from gateway.db import Database
+from gateway.ratelimits import Buckets
 from gateway.upstreams import SEPARATOR, Upstreams
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -36,6 +38,7 @@ CONNECTIONS_GRACE_SECONDS = 3
 
 db = Database()
 upstreams = Upstreams(on_change=db.on_upstream_change)
+buckets = Buckets(on_change=db.on_redis_change)
 
 
 @asynccontextmanager
@@ -49,8 +52,10 @@ async def lifespan(_: Server) -> AsyncIterator[None]:
         upstreams.apply(db.upstreams)
         await tg.start(upstreams.run)
         tg.start_soon(db.refresh_forever, upstreams.apply)
+        tg.start_soon(buckets.check_forever)
         yield
         tg.cancel_scope.cancel()
+    await buckets.close()
     await db.close()
 
 
@@ -81,6 +86,26 @@ def _may_call(caller: ApiKey | None):
     return allowed
 
 
+def _limit(caller: ApiKey):
+    async def before_send(upstream: str, tool: str) -> CallToolResult | None:
+        agent = caller.agent_id
+        refusal = await buckets.take(agent, upstream, tool,
+                                     db.limits.overall(agent), db.limits.per_tool(agent, upstream, tool))
+        if refusal is None:
+            return None
+        name, wait = f"{upstream}{SEPARATOR}{tool}", refusal.retry_after_seconds
+        log.warning("rate-limited %s for %s: %s limit, retry in %ds", name, _who(caller), refusal.limit, wait)
+        # A tool error, not a protocol error, so the agent's model reads it and can wait.
+        too_many = f"calls to {name}" if refusal.limit == "tool" else "calls in total"
+        return CallToolResult(
+            is_error=True,
+            content=[TextContent(type="text", text=f"Rate limited: too many {too_many}. "
+                                                   f"Try again in {wait} second{'' if wait == 1 else 's'}.")],
+            structured_content={"error": "rate_limited", "limit": refusal.limit, "retry_after_seconds": wait},
+        )
+    return before_send
+
+
 async def list_tools(ctx, params: PaginatedRequestParams | None) -> ListToolsResult:
     return ListToolsResult(tools=upstreams.list_tools(_may_list(_caller(ctx))))
 
@@ -94,12 +119,14 @@ async def call_tool(ctx, params: CallToolRequestParams) -> CallToolResult:
         )])
     caller = _caller(ctx)
     log.info("call %s by %s", params.name, _who(caller))
-    return await upstreams.call_tool(params.name, params.arguments or {}, _may_call(caller))
+    return await upstreams.call_tool(params.name, params.arguments or {}, _may_call(caller),
+                                     _limit(caller) if caller else None)
 
 
 async def health(request: Request) -> JSONResponse:
     # The gateway itself is healthy even when an upstream is down; it keeps serving the others.
-    return JSONResponse({"status": "ok", "upstreams": upstreams.status(), "database": db.status()})
+    return JSONResponse({"status": "ok", "upstreams": upstreams.status(), "database": db.status(),
+                         "redis": buckets.status()})
 
 
 server = Server(

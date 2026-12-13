@@ -58,6 +58,8 @@ services:
       PGUSER: gateway
       PGPASSWORD: ${GATEWAY_DB_PASSWORD:?set GATEWAY_DB_PASSWORD in .env}
       PGSSLMODE: disable
+      REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
     # Waits for the migrations, because its list of upstreams is in the database. For the
     # upstreams, start order only: it connects to each one as soon as it's up.
     depends_on:
@@ -66,6 +68,9 @@ services:
       notes:
         condition: service_started
       filesystem:
+        condition: service_started
+      # Start order only: if Redis is down, calls go through without rate limits (fail open).
+      redis:
         condition: service_started
     read_only: true
     tmpfs:
@@ -110,6 +115,34 @@ services:
     security_opt:
       - no-new-privileges:true
     mem_limit: 384m
+
+  # Rate-limit buckets. Memory only, nothing saved to disk: a lost bucket comes back full,
+  # the same as an idle agent's, so there's no volume.
+  redis:
+    image: redis:8.12-alpine
+    user: "999:1000"  # the image's own redis user, so it needs no Linux capabilities
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    # The password goes in on stdin ("redis-server -" reads settings from it), because
+    # command-line arguments are visible to anyone who runs ps.
+    # 32 MB holds well over 100,000 buckets. When it's full, the least recently used bucket
+    # goes, and that agent simply gets a full bucket.
+    entrypoint: ["sh", "-c", 'printf "requirepass %s\n" "$$REDIS_PASSWORD" | exec redis-server - --save "" --appendonly no --maxmemory 32mb --maxmemory-policy allkeys-lru']
+    # No published port: only services on Compose's network can reach it.
+    # To look inside: docker compose exec redis sh -c 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli'
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
 
   # Runs any migrations in db/migrations that haven't run yet, writes db/schema.sql, then exits.
   migrate:

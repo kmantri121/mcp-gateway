@@ -1,12 +1,16 @@
-"""Rate limits: which limit applies to a call, and the admin command's parsing. The buckets
-themselves are in Redis and tested there."""
+"""Rate limits: which limit applies to a call, the admin command's parsing, and how the gateway
+talks to Redis (with a fake Redis). The Lua script itself runs only in real Redis, so the
+full-system tests check it."""
 
 import argparse
+import time
 
 import pytest
 
 from gateway.admin import _parser, _rate, _upstream_and_tool
-from gateway.ratelimits import Limit, Limits, per_minute_setting
+from gateway.ratelimits import Buckets, Limit, Limits, Refusal, per_minute_setting
+
+pytestmark = pytest.mark.anyio
 
 BOT, OTHER_BOT = 1, 2
 
@@ -69,3 +73,56 @@ def test_the_limit_command_reads_both_forms():
     assert (overall.agent, overall.target, overall.rate) == ("research-bot", [], 30)
     one_tool = parser.parse_args(["limit", "research-bot", "notes", "add_note", "5/min"])
     assert (one_tool.target, one_tool.rate) == (["notes", "add_note"], 5)
+
+
+# --- talking to Redis (fake) --------------------------------------------------------------
+
+async def test_a_refusal_says_which_bucket_and_rounds_the_wait_up(fake_redis):
+    buckets = Buckets(client=fake_redis)
+    assert await buckets.take(BOT, "notes", "add_note", 120, 60) is None
+    fake_redis.answer = [2, 3500]
+    assert await buckets.take(BOT, "notes", "add_note", 120, 60) == Refusal("tool", 4)
+    fake_redis.answer = [1, 120]
+    assert await buckets.take(BOT, "notes", "add_note", 120, 60) == Refusal("overall", 1)
+
+
+async def test_both_keys_carry_the_agent_as_a_hash_tag(fake_redis):
+    await Buckets(client=fake_redis).take(7, "notes", "add_note", 120, 60)
+    assert fake_redis.calls == [(["rl:{7}", "rl:{7}:notes:add_note"], [120, 60])]
+
+
+async def test_redis_down_fails_open_and_is_reported_once(fake_redis, caplog):
+    changes = []
+    buckets = Buckets(client=fake_redis, on_change=lambda state, reason: changes.append(state))
+    fake_redis.error = ConnectionError("Connection refused")
+    assert await buckets.take(BOT, "notes", "add_note", 120, 60) is None
+    assert await buckets.take(BOT, "notes", "add_note", 120, 60) is None
+    assert changes == ["down"] and buckets.status() == "down"
+    assert caplog.text.count("calls go through without rate limits") == 1
+
+
+async def test_a_slow_redis_is_given_up_on_within_a_tenth_of_a_second(fake_redis):
+    fake_redis.delay = 5
+    buckets = Buckets(client=fake_redis)
+    started = time.monotonic()
+    assert await buckets.take(BOT, "notes", "add_note", 120, 60) is None
+    assert time.monotonic() - started < 0.5
+    assert buckets.status() == "down"
+
+
+async def test_the_check_notices_a_restart_an_outage_and_the_recovery(fake_redis):
+    changes = []
+    buckets = Buckets(client=fake_redis, on_change=lambda state, reason: changes.append(state))
+    assert buckets.status() == "unknown"
+    await buckets.check()
+    assert buckets.status() == "up" and changes == []  # the first answer is no change
+    await buckets.check()
+    assert changes == []  # same run_id: nothing happened
+    fake_redis.run_id = "run-2"
+    await buckets.check()
+    assert changes == ["restarted"]
+    fake_redis.error = ConnectionError("Connection refused")
+    await buckets.check()
+    fake_redis.error, fake_redis.run_id = None, "run-3"
+    await buckets.check()
+    assert changes == ["restarted", "down", "up", "restarted"] and buckets.status() == "up"

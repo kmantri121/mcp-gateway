@@ -33,6 +33,7 @@ ENV = {
     "GATEWAY_PORT": str(PORT),
     "MIGRATOR_DB_PASSWORD": secrets.token_urlsafe(24),
     "GATEWAY_DB_PASSWORD": secrets.token_urlsafe(24),
+    "REDIS_PASSWORD": secrets.token_urlsafe(24),
     "ADMIN_ACTOR": "system-test",
 }
 KEY = ""  # the test agent's API key, created once the stack is up
@@ -46,8 +47,12 @@ def compose(*args, check=True, env=None):
 
 
 def health():
+    return full_health()["upstreams"]
+
+
+def full_health():
     with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2) as response:
-        return json.load(response)["upstreams"]
+        return json.load(response)
 
 
 def health_inside():
@@ -144,6 +149,9 @@ def stack():
         # The tests below use every tool, including writes, so this agent may use them all.
         assert admin("allow", "test-runner", "notes").returncode == 0
         assert admin("allow", "test-runner", "fs").returncode == 0
+        # The tests below aren't about rate limits (those use their own agents), so give this
+        # agent room for every call they make in a minute.
+        assert admin("limit", "test-runner", "1000/min").returncode == 0
         KEY = new_key("test-runner")
         # A new key is picked up on the gateway's next refresh, within 30 seconds, in the
         # same snapshot as the rules above.
@@ -178,7 +186,7 @@ def test_only_the_gateway_has_a_published_port():
         service = json.loads(line)
         if service["Service"] != "migrate":  # one-off job, not a long-running service
             published[service["Service"]] = any(p.get("PublishedPort") for p in service.get("Publishers") or [])
-    assert published == {"gateway": True, "notes": False, "filesystem": False, "postgres": False}
+    assert published == {"gateway": True, "notes": False, "filesystem": False, "postgres": False, "redis": False}
 
 
 # --- API keys -----------------------------------------------------------------------------
@@ -383,6 +391,85 @@ async def test_50_concurrent_calls():
                 tg.start_soon(call, "notes__search_notes", {"query": "x"})
                 tg.start_soon(call, "fs__list_allowed_directories", {})
     assert len(results) == 50 and not any(r.is_error for r in results)
+
+
+# --- rate limits in Redis -----------------------------------------------------------------
+
+def agent_with_key(name, *limits):
+    """A new agent with these rate limits, and a key the gateway has accepted."""
+    assert admin("create-agent", name, "--owner", "tests").returncode == 0
+    for limit in limits:
+        assert admin("limit", name, *limit).returncode == 0
+    key = new_key(name)
+    # The limits are loaded in the same snapshot as the key (one REPEATABLE READ transaction).
+    wait_for(lambda: status_with_key(key) != 401, f"{name}'s key to be accepted", timeout=45)
+    return key
+
+
+def search(gw):
+    return gw.call_tool("notes__search_notes", {"query": "x"})
+
+
+async def test_a_tool_limit_holds_exactly_under_concurrent_calls_then_refills():
+    key = agent_with_key("burst-bot", ("notes", "search_notes", "10/min"))
+    async with gateway(key) as gw:
+        results = []
+
+        async def call():
+            results.append(await search(gw))
+
+        async with anyio.create_task_group() as tg:
+            for _ in range(25):
+                tg.start_soon(call)
+        limited = [r for r in results if r.is_error]
+        # Exactly 10, not 11: two calls at the same moment never both took the last token.
+        assert len(results) - len(limited) == 10
+        assert {r.structured_content["error"] for r in limited} == {"rate_limited"}
+        assert {r.structured_content["limit"] for r in limited} == {"tool"}
+        wait = max(r.structured_content["retry_after_seconds"] for r in limited)
+        assert 1 <= wait <= 6  # 10 a minute: a new token every 6 seconds
+        assert "Try again in" in text(limited[0])
+        # Another tool has its own bucket.
+        assert not (await gw.call_tool("fs__list_allowed_directories", {})).is_error
+        await anyio.sleep(wait)
+        assert not (await search(gw)).is_error  # refilled
+    assert "rate-limited notes__search_notes for burst-bot" in compose("logs", "gateway").stdout
+
+
+async def test_the_overall_limit_counts_every_tool():
+    key = agent_with_key("total-bot", ("3/min",))
+    async with gateway(key) as gw:
+        results = [await search(gw), await gw.call_tool("fs__list_allowed_directories", {}),
+                   await search(gw), await gw.call_tool("fs__list_allowed_directories", {})]
+    assert [r.is_error for r in results] == [False, False, False, True]
+    assert results[3].structured_content["limit"] == "overall"
+    assert "too many calls in total" in text(results[3])
+
+
+async def test_redis_down_lets_calls_through_and_a_restart_is_logged():
+    key = agent_with_key("outage-bot", ("1/min",))
+    async with gateway(key) as gw:
+        assert not (await search(gw)).is_error
+        assert (await search(gw)).is_error  # the limit holds while Redis is up
+    compose("stop", "redis")
+    try:
+        async with gateway(key) as gw:
+            for _ in range(3):
+                assert not (await search(gw)).is_error  # fail open: no limit, but calls work
+        wait_for(lambda: full_health()["redis"] == "down", "the gateway to report Redis down", timeout=15)
+    finally:
+        compose("start", "redis")
+    wait_for(lambda: container_healthy("redis"), "Redis to be ready")
+    wait_for(lambda: full_health()["redis"] == "up", "the gateway to see Redis back", timeout=20)
+
+    def redis_events():
+        return sql("select action from events where subject_type = 'redis' order by id").stdout.split()
+    # A new Redis has a new run_id, so the restart is logged even though nothing else changed.
+    wait_for(lambda: redis_events()[-3:] == ["redis_down", "redis_up", "redis_restarted"], "the Redis events")
+    assert "redis: restarted, rate-limit buckets reset to full" in compose("logs", "gateway").stdout
+    async with gateway(key) as gw:
+        assert not (await search(gw)).is_error  # buckets came back full
+        assert (await search(gw)).is_error  # and the limit applies again
 
 
 def test_healthy_upstreams_keep_their_connection():
