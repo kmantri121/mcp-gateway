@@ -8,6 +8,10 @@
     docker compose run --rm admin deny research-bot fs           # every tool on fs
     docker compose run --rm admin remove-rule research-bot notes add_note
     docker compose run --rm admin list-rules
+    docker compose run --rm admin limit research-bot 30/min      # overall
+    docker compose run --rm admin limit research-bot notes add_note 5/min
+    docker compose run --rm admin remove-limit research-bot notes add_note
+    docker compose run --rm admin list-limits
 
 The gateway's own login can only read these tables, so it can never create a key. Every
 change is written together with its events row in one transaction: both or neither.
@@ -24,6 +28,7 @@ import sys
 import asyncpg
 
 from gateway.auth import hash_key, label, new_key
+from gateway.ratelimits import DEFAULT_OVERALL, DEFAULT_PER_TOOL
 
 
 class AdminError(Exception):
@@ -95,10 +100,15 @@ def _rule_name(agent: str, upstream: str, tool: str | None) -> str:
     return f"{agent} {upstream} {tool or '*'}"  # *: every tool on the upstream
 
 
-async def _agent_and_upstream(conn, agent: str, upstream: str) -> tuple[int, int]:
+async def _agent_id(conn, agent: str) -> int:
     agent_id = await conn.fetchval("SELECT id FROM agents WHERE name = $1", agent)
     if agent_id is None:
         raise AdminError(f"No agent {agent!r}. Create it first with create-agent.")
+    return agent_id
+
+
+async def _agent_and_upstream(conn, agent: str, upstream: str) -> tuple[int, int]:
+    agent_id = await _agent_id(conn, agent)
     upstream_id = await conn.fetchval("SELECT id FROM upstreams WHERE name = $1", upstream)
     if upstream_id is None:
         raise AdminError(f"No upstream {upstream!r}.")
@@ -159,6 +169,95 @@ async def list_rules(conn) -> None:
     print("\nNo rule: read-only tools allowed, everything else denied. Deny beats allow.")
 
 
+def _limit_name(agent: str, upstream: str | None, tool: str | None) -> str:
+    return agent if tool is None else f"{agent} {upstream} {tool}"
+
+
+async def _limit_ids(conn, agent: str, upstream: str | None) -> tuple[int, int | None]:
+    if upstream is None:  # the agent's overall limit
+        return await _agent_id(conn, agent), None
+    return await _agent_and_upstream(conn, agent, upstream)
+
+
+async def set_limit(conn, agent: str, upstream: str | None, tool: str | None, per_minute: int) -> None:
+    """One limit per agent overall, and one per agent and tool, so this adds it or changes it."""
+    name = _limit_name(agent, upstream, tool)
+    try:
+        async with conn.transaction():
+            agent_id, upstream_id = await _limit_ids(conn, agent, upstream)
+            # FOR UPDATE: someone changing the same limit at the same moment waits for us.
+            before = await conn.fetchval(
+                """SELECT per_minute FROM rate_limits
+                   WHERE agent_id = $1 AND upstream_id IS NOT DISTINCT FROM $2
+                     AND tool_name IS NOT DISTINCT FROM $3 FOR UPDATE""",
+                agent_id, upstream_id, tool)
+            if before == per_minute:
+                print(f"Already {per_minute}/min: {name}.")
+                return
+            if before is None:
+                await conn.execute(
+                    "INSERT INTO rate_limits (agent_id, upstream_id, tool_name, per_minute) VALUES ($1, $2, $3, $4)",
+                    agent_id, upstream_id, tool, per_minute)
+            else:
+                await conn.execute(
+                    """UPDATE rate_limits SET per_minute = $4
+                       WHERE agent_id = $1 AND upstream_id IS NOT DISTINCT FROM $2
+                         AND tool_name IS NOT DISTINCT FROM $3""",
+                    agent_id, upstream_id, tool, per_minute)
+            await _event(conn, "rate_limit_created" if before is None else "rate_limit_changed", "rate_limit",
+                         name, before=None if before is None else {"per_minute": before},
+                         after={"per_minute": per_minute})
+    except asyncpg.UniqueViolationError:
+        # Both of us found no row and inserted; the unique constraint let only one through.
+        raise AdminError(f"Someone set the limit for {name} at the same moment. Run the command again.") from None
+    print(f"Limit {per_minute}/min: {name}. The gateway applies it within 30 seconds.")
+
+
+async def remove_limit(conn, agent: str, upstream: str | None, tool: str | None) -> None:
+    name = _limit_name(agent, upstream, tool)
+    async with conn.transaction():
+        agent_id, upstream_id = await _limit_ids(conn, agent, upstream)
+        before = await conn.fetchval(
+            """DELETE FROM rate_limits
+               WHERE agent_id = $1 AND upstream_id IS NOT DISTINCT FROM $2 AND tool_name IS NOT DISTINCT FROM $3
+               RETURNING per_minute""",
+            agent_id, upstream_id, tool)
+        if before is None:
+            raise AdminError(f"No limit for {name}. See list-limits.")
+        await _event(conn, "rate_limit_removed", "rate_limit", name, before={"per_minute": before})
+    print(f"Removed: {name}. The default applies again within 30 seconds.")
+
+
+async def list_limits(conn) -> None:
+    rows = await conn.fetch(
+        """SELECT a.name AS agent, u.name AS upstream, r.tool_name, r.per_minute, r.created_at
+           FROM rate_limits r JOIN agents a ON a.id = r.agent_id LEFT JOIN upstreams u ON u.id = r.upstream_id
+           ORDER BY a.name, u.name NULLS FIRST, r.tool_name""")
+    print(f"{'AGENT':<24} {'UPSTREAM':<12} {'TOOL':<24} {'PER MINUTE':<10} CREATED")
+    for row in rows:
+        upstream, tool = (row["upstream"], row["tool_name"]) if row["tool_name"] else ("(overall)", "")
+        print(f"{row['agent']:<24} {upstream:<12} {tool:<24} {row['per_minute']:<10} {row['created_at']:%Y-%m-%d %H:%M}")
+    print(f"\nNo limit set: the gateway's defaults apply, {DEFAULT_OVERALL}/min overall and {DEFAULT_PER_TOOL}/min "
+          "per tool, unless its settings change them.")
+
+
+def _rate(value: str) -> int:
+    number, slash, unit = value.partition("/")
+    if not (slash and unit == "min" and number.isascii() and number.isdigit() and 1 <= int(number) <= 1_000_000):
+        raise argparse.ArgumentTypeError("write it as calls per minute, 1 to 1000000, like 60/min "
+                                         "(to block a tool, use deny)")
+    return int(number)
+
+
+def _upstream_and_tool(parser: argparse.ArgumentParser, words: list[str]) -> tuple[str | None, str | None]:
+    """Nothing (the agent's overall limit), or an upstream and a tool."""
+    if not words:
+        return None, None
+    if len(words) != 2 or not all(words):
+        parser.error("give an upstream and a tool, or neither for the agent's overall limit")
+    return words[0], words[1]
+
+
 def _tool_name(value: str) -> str:
     if not value:
         raise argparse.ArgumentTypeError("leave the tool out for every tool; it can't be empty")
@@ -177,7 +276,7 @@ async def list_keys(conn) -> None:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="admin", description="Manage the gateway's agents, API keys, and permission rules.")
+    parser = argparse.ArgumentParser(prog="admin", description="Manage the gateway's agents, API keys, permission rules, and rate limits.")
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser("create-agent", help="add an agent")
     p.add_argument("name")
@@ -195,11 +294,22 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("upstream")
         p.add_argument("tool", nargs="?", type=_tool_name, help="the upstream's own tool name; leave out for every tool")
     commands.add_parser("list-rules", help="every rule, by agent")
+    p = commands.add_parser("limit", help="set an agent's calls per minute, overall or on one tool")
+    p.add_argument("agent")
+    p.add_argument("target", nargs="*", metavar="upstream tool", help="leave out for the agent's overall limit")
+    p.add_argument("rate", type=_rate, help="calls per minute, like 60/min")
+    p = commands.add_parser("remove-limit", help="delete a limit, so the default applies again")
+    p.add_argument("agent")
+    p.add_argument("target", nargs="*", metavar="upstream tool", help="leave out for the agent's overall limit")
+    commands.add_parser("list-limits", help="every limit that differs from the defaults, by agent")
     return parser
 
 
 async def main(argv: list[str]) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.command in ("limit", "remove-limit"):
+        args.upstream, args.tool = _upstream_and_tool(parser, args.target)
     if not os.environ.get("ADMIN_ACTOR"):
         print("Set ADMIN_ACTOR to your name; it's recorded with every change.", file=sys.stderr)
         return 2
@@ -217,8 +327,14 @@ async def main(argv: list[str]) -> int:
             await set_rule(conn, args.command, args.agent, args.upstream, args.tool)
         elif args.command == "remove-rule":
             await remove_rule(conn, args.agent, args.upstream, args.tool)
-        else:
+        elif args.command == "list-rules":
             await list_rules(conn)
+        elif args.command == "limit":
+            await set_limit(conn, args.agent, args.upstream, args.tool, args.rate)
+        elif args.command == "remove-limit":
+            await remove_limit(conn, args.agent, args.upstream, args.tool)
+        else:
+            await list_limits(conn)
     except AdminError as exc:
         print(exc, file=sys.stderr)
         return 1

@@ -18,7 +18,7 @@ Last updated: 5 Dec 2026 (the log queue is flushed on shutdown).
 10. [Gateway: connecting to upstreams](#10-gateway-connecting-to-upstreams)
 11. [Database](#11-database)
 12. [Regression tests](#12-regression-tests)
-13. [Week 2: database and API keys](#13-week-2-database-and-api-keys)
+13. [Week 2: database, API keys, permissions, and rate limits](#13-week-2-database-api-keys-permissions-and-rate-limits)
 14. [Still to decide](#14-still-to-decide)
 
 ---
@@ -70,7 +70,7 @@ Your Mac
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
 - All four containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB).
 - The gateway checks both upstreams every 10 seconds by asking for their tool list (a ping until 6 Dec; see section 13).
-- Regression tests: `uv run pytest` (88 fast tests, a few seconds) and `uv run pytest -m system` (30 full-system tests, about 6 minutes, on a throwaway copy of the stack).
+- Regression tests: `uv run pytest` (96 fast tests, a few seconds) and `uv run pytest -m system` (34 full-system tests, about 6 minutes, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
 - PostgreSQL uses about 23 MB of its 384 MB cap.
 - Every request needs an API key (`Authorization: Bearer gw_...`); keys are made with `docker compose run --rm admin`.
@@ -467,6 +467,7 @@ Decided one question at a time and built 23 Oct 2026. The gateway starts using i
 | `api_keys` | The agents' keys | Only a SHA-256 hash; first characters kept to tell keys apart; several per agent for rotation |
 | `upstreams` | The MCP servers | Name is the tool prefix; the gateway rereads it every 30 seconds (since 27 Oct) |
 | `policies` | Allow/deny per agent, server, and tool (blank: all tools) | Deny beats allow; no rule means safe defaults: read yes, write and delete no |
+| `rate_limits` | Calls per minute for one agent, overall or on one tool (added 13 Dec) | Only overrides; no row means the defaults. Upstream and tool both set or both blank |
 | `audit_log` | Every agent request, including denials and failures | Append-only; secrets blanked; large arguments stored as size plus hash; hash-chain columns for week 2 |
 | `events` | Every change, by a person or detected by the gateway | Append-only; who, what, why, before and after |
 
@@ -509,7 +510,7 @@ Added 23 Oct 2026, before week 2, so new work can't quietly break what already w
 
 ---
 
-## 13. Week 2: database, API keys, and permissions
+## 13. Week 2: database, API keys, permissions, and rate limits
 
 Decided one question at a time. The database connection was built 27 Oct (`gateway/db.py`), API keys 28 Oct (`gateway/auth.py`, `gateway/admin.py`), permissions 5 Dec (`gateway/permissions.py`).
 
@@ -628,13 +629,36 @@ Decided one question at a time. The database connection was built 27 Oct (`gatew
 - **Tested:** a new system test watches a healthy stack for 25 seconds (two checks) and fails on any reconnect. Against the old code it failed (2 reconnects); against the new code it passes. Fast tests: a failed check drops the connection, a changed tool list is picked up, a check on a replaced connection changes nothing.
 - **Interview line:** "The 2026 MCP spec removed ping, and my two upstreams speak different protocol versions, so the health check asks each one for its tool list instead, the one request every version supports. It proves the server can do real work, and it keeps the gateway's copy of each tool's labels current, which matters because permissions depend on them."
 
+### Rate limits: what a bucket counts (10 Dec)
+- **Two buckets per call:** the agent's overall bucket and its bucket for that one tool. A call goes through only if both have a token, and one Lua script checks both, so a refused call doesn't spend a token from the other.
+- **Why both:** the overall bucket keeps one agent from flooding the gateway; the per-tool bucket keeps it from hammering one expensive or risky tool while its total looks fine.
+- **Not agent only:** an agent could spend its whole budget on writes. **Not tool only:** an agent with 20 tools would get 20 times the traffic.
+- **Standard practice:** layered limits, like GitHub's main and secondary limits or Stripe's per-account and per-endpoint ones. The all-or-nothing check is a small extra: many systems check each limit separately and accept a wasted token.
+- **Cost:** one Redis round trip either way, since both keys are in the same script. The second bucket adds microseconds of work inside Redis.
+- **Interview line:** "Each call takes a token from the agent's overall bucket and from its bucket for that tool, like GitHub's primary and secondary limits. Both are checked in one Lua script: one round trip, all or nothing."
+
+### Rate limits: the numbers (10-13 Dec)
+- **One number, calls per minute.** The bucket holds that many and refills at that rate: `60/min` means a burst of up to 60, then one a second. A separate burst setting can be added later if a real need shows up.
+- **Defaults 120 a minute overall and 60 per tool,** from `RATE_LIMIT_PER_MINUTE` and `RATE_LIMIT_PER_TOOL_PER_MINUTE`. An agent thinks between calls, so 120 doesn't get in its way, but it stops one stuck in a loop, the main danger with AI agents. Per tool is half, so one tool can't use the whole budget. A bad value stops the gateway at startup.
+- **These are starting guesses,** to be tuned from the audit log's real traffic.
+- **Not lower (30):** a busy legitimate agent would hit it, and annoying limits get switched off. **Not unlimited by default:** a new agent in a loop is exactly the case to stop.
+
+### Rate limits: where overrides are kept (11-13 Dec)
+- **Defaults for everyone, overrides per agent** in a `rate_limits` table, loaded into the in-memory copy with the upstreams, keys, and rules (the same 30-second, REPEATABLE READ load). A limit changes without a restart, and every change has an `events` row.
+- **A row is one of the two buckets:** an agent's overall limit (upstream and tool blank) or its limit on one tool. No "every tool on an upstream" row, which would need a third bucket or an ambiguous meaning.
+- **No duplicates, enforced by the database:** `UNIQUE NULLS NOT DISTINCT (agent, upstream, tool)`, because a plain UNIQUE treats blanks as different and would allow two overall limits for one agent; and a CHECK that upstream and tool are both set or both blank. Limits are 1 to 1,000,000 a minute; blocking a tool is what deny is for.
+- **Admin commands:** `limit AGENT [UPSTREAM TOOL] N/min`, `remove-limit`, `list-limits`, with `rate_limit_created`, `rate_limit_changed`, and `rate_limit_removed` events (before and after). If two admins add the same limit at the same moment, the unique constraint lets one through and the other is told to run the command again.
+- **Not a materialized view for the load:** the tables are tiny and the load runs in the background every 30 seconds, so there's nothing to speed up, and it would add a second layer of staleness.
+- **Tested:** fast tests for which limit applies (defaults, an override touching only its own bucket, another agent, the same tool name on another upstream), the env settings, and the command's parsing. Full system: changes recorded with before and after; the database refuses a second overall limit and a half (upstream without tool) limit; the gateway's own login loads the table.
+- **Interview line:** "Defaults from config, overrides per agent in Postgres, loaded with the rest of the settings so they change without a restart. A unique constraint with NULLS NOT DISTINCT makes a duplicate limit impossible at the database level."
+
 ---
 
 ## 14. Still to decide
 
 Week 2: control. Each will be added here once decided.
 
-- Rate limiting with Redis.
+- Rate limiting in Redis: what a limited agent is told, what happens when Redis is down, and how Redis is run.
 - Writing the audit log, including the hash chain and redaction.
 - Crash safety for the audit log: whether a call waits until its audit row is saved before it's forwarded, or rows go to a buffer file on a volume first, so a sudden kill can't lose them.
 - Idempotency keys for the notes server.

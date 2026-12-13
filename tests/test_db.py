@@ -24,6 +24,7 @@ class FakePool:
         self.upstreams = [{"name": n, "url": u} for n, u in upstreams]
         self.keys = []  # rows as the gateway's key query returns them
         self.rules = []  # rows as the gateway's rule query returns them
+        self.limits = []  # rows as the gateway's rate-limit query returns them
         self.down = False
         self.transactions = []  # the options each transaction was opened with
         self.written = []
@@ -44,6 +45,8 @@ class FakePool:
             raise ConnectionRefusedError("database down")
         if "policies" in query:
             return list(self.rules)
+        if "rate_limits" in query:
+            return list(self.limits)
         return list(self.keys if "api_keys" in query else self.upstreams)
 
     def add_key(self, key, agent="research-bot"):
@@ -307,3 +310,17 @@ async def test_an_outage_keeps_the_last_rules(monkeypatch):
     with anyio.move_on_after(0.1):
         await d.refresh_forever(lambda _: None)
     assert d.up is False and may_delete(d)
+
+
+# --- rate-limit overrides -----------------------------------------------------------------
+
+async def test_limits_are_loaded_and_a_change_lands_on_refresh():
+    pool = FakePool()
+    pool.limits = [{"agent_id": 1, "upstream": None, "tool_name": None, "per_minute": 30}]
+    d = await started(pool)
+    assert d.limits.overall(1) == 30
+    assert d.limits.per_tool(1, "notes", "add_note") == d.limits.default_per_tool
+
+    pool.limits.append({"agent_id": 1, "upstream": "notes", "tool_name": "add_note", "per_minute": 5})
+    await d.refresh()
+    assert d.limits.per_tool(1, "notes", "add_note") == 5

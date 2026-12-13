@@ -178,6 +178,37 @@ ALTER TABLE public.policies ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
 
 
 --
+-- Name: rate_limits; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.rate_limits (
+    id bigint NOT NULL,
+    agent_id bigint NOT NULL,
+    upstream_id bigint,
+    tool_name text,
+    per_minute integer NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT rate_limits_check CHECK (((upstream_id IS NULL) = (tool_name IS NULL))),
+    CONSTRAINT rate_limits_per_minute_check CHECK (((per_minute >= 1) AND (per_minute <= 1000000))),
+    CONSTRAINT rate_limits_tool_name_check CHECK ((tool_name <> ''::text))
+);
+
+
+--
+-- Name: rate_limits_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.rate_limits ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.rate_limits_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: schema_migrations; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -277,6 +308,22 @@ ALTER TABLE ONLY public.policies
 
 ALTER TABLE ONLY public.policies
     ADD CONSTRAINT policies_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: rate_limits rate_limits_agent_id_upstream_id_tool_name_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rate_limits
+    ADD CONSTRAINT rate_limits_agent_id_upstream_id_tool_name_key UNIQUE NULLS NOT DISTINCT (agent_id, upstream_id, tool_name);
+
+
+--
+-- Name: rate_limits rate_limits_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rate_limits
+    ADD CONSTRAINT rate_limits_pkey PRIMARY KEY (id);
 
 
 --
@@ -387,6 +434,22 @@ ALTER TABLE ONLY public.policies
 
 
 --
+-- Name: rate_limits rate_limits_agent_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rate_limits
+    ADD CONSTRAINT rate_limits_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES public.agents(id);
+
+
+--
+-- Name: rate_limits rate_limits_upstream_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rate_limits
+    ADD CONSTRAINT rate_limits_upstream_id_fkey FOREIGN KEY (upstream_id) REFERENCES public.upstreams(id);
+
+
+--
 -- PostgreSQL database dump complete
 --
 
@@ -404,4 +467,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261023000004'),
     ('20261023000005'),
     ('20261023000006'),
-    ('20261027000001');
+    ('20261027000001'),
+    ('20261213000001');

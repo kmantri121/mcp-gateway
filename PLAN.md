@@ -49,6 +49,8 @@ Design questions: Why prefix tool names by server? What should listing tools ret
 - [x] Per-agent allow and deny rules for each tool, stored in PostgreSQL and checked against the gateway's in-memory copy (refreshed every 30 seconds, like the keys; Redis dropped here, see DECISIONS.md). No rule: read-only tools allowed, everything else denied; deny beats allow. Each agent's tool list is filtered, and a denied call looks like an unknown tool. Rules are changed with the admin command (5 Dec)
 - [x] Upstream health check fixed: `tools/list` every 10 seconds instead of `ping`, which the 2026-07-28 MCP protocol removed (the notes server had been reconnecting every 10 seconds since week 1); the answer also keeps each tool's labels current (6 Dec)
 - [ ] Token-bucket rate limiting per agent and per tool in Redis, made atomic with a Lua script so simultaneous calls cannot slip past the limit
+  - [x] The limits: two buckets per call (agent overall, agent on one tool), in calls per minute; defaults 120 and 60; per-agent overrides in a `rate_limits` table, loaded with the other settings and changed with the admin command (13 Dec)
+  - [ ] The buckets in Redis, and refusing calls over the limit
 - [ ] An audit row for every call (agent, tool, decision, status, latency), with secrets in arguments redacted and each row storing a hash of the previous row so tampering is detectable
 - [x] Timeouts on every upstream call, so one slow server cannot hang an agent
   - [x] Done in week 1 (22 Oct): the gateway's own 30-second timer on every forwarded call; tested with a frozen server, which gave up after 30.03 s

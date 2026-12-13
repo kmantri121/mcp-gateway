@@ -4,7 +4,7 @@ A gateway that sits between AI agents and the MCP servers they use, so every too
 
 ## Status
 
-Week 1 is complete. The gateway routes agents' calls to both upstream MCP servers, and a regression suite guards all of it. Week 2 so far: settings in PostgreSQL, API keys, and per-agent permissions. Rate limits and auditing are next.
+Week 1 is complete. The gateway routes agents' calls to both upstream MCP servers, and a regression suite guards all of it. Week 2 so far: settings in PostgreSQL, API keys, per-agent permissions, and rate-limit settings. Enforcing the rate limits in Redis is in progress; auditing is next.
 
 | Component | State |
 | --- | --- |
@@ -64,6 +64,19 @@ docker compose run --rm admin list-rules
 ```
 
 Each agent's tool list shows only what it may call, and a denied call gets the same "Unknown tool" answer as a tool that doesn't exist; the real reason is in the gateway's log. Changes apply within 30 seconds. After changing the admin code, rebuild it with `docker compose build admin` (`up --build` skips it).
+
+### Rate limits
+
+Every call will take a token from two buckets: the agent's overall bucket and its bucket for that tool. A limit is calls per minute; the bucket holds that many and refills at that rate. The defaults are 120 a minute overall and 60 per tool (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_TOOL_PER_MINUTE`). Overrides for one agent:
+
+```bash
+docker compose run --rm admin limit research-bot 30/min                 # overall
+docker compose run --rm admin limit research-bot notes add_note 5/min   # one tool
+docker compose run --rm admin remove-limit research-bot notes add_note
+docker compose run --rm admin list-limits
+```
+
+The limits are stored and loaded now; the buckets that enforce them (Redis, with a Lua script) are being built.
 
 `GET http://localhost:8000/health` shows whether each upstream is connected, for example `{"status": "ok", "upstreams": {"notes": "up", "fs": "up"}, "database": {"status": "up", "settings_age_seconds": 12, "queued_rows": 0}}`.
 
@@ -160,8 +173,8 @@ uv run pytest            # fast tests: a few seconds, no Docker
 uv run pytest -m system  # full-system tests: about 6 minutes
 ```
 
-- **Fast tests** (`tests/test_*.py`) check each piece on its own: the notes server (run in-process with a temporary file), tool naming, routing, the retry, timeout, and health-check rules, adding and removing upstreams while running (with a fake upstream connection), the database layer's copy, queue, and fail-closed limits (with a fake connection pool), the API-key check and key format, and the permission rules and how the gateway applies them.
-- **Full-system tests** (`tests/system/`) start a throwaway copy of the whole stack (Compose project `mcp-gateway-test`, gateway on port 18000, fresh volumes and random passwords), check that healthy upstreams keep their connections, replay real failures (restarts, a stopped server, a frozen server, 50 concurrent calls, escape attempts, database permission attacks, disabling an upstream with SQL, stopping the database, requests without a key, revoking a key, disabling an agent, permission rules changing while agents are connected, the admin command), then delete it, even if a test fails. The everyday stack and its data are never touched.
+- **Fast tests** (`tests/test_*.py`) check each piece on its own: the notes server (run in-process with a temporary file), tool naming, routing, the retry, timeout, and health-check rules, adding and removing upstreams while running (with a fake upstream connection), the database layer's copy, queue, and fail-closed limits (with a fake connection pool), the API-key check and key format, the permission rules and how the gateway applies them, and which rate limit applies and how the admin command reads it.
+- **Full-system tests** (`tests/system/`) start a throwaway copy of the whole stack (Compose project `mcp-gateway-test`, gateway on port 18000, fresh volumes and random passwords), check that healthy upstreams keep their connections, replay real failures (restarts, a stopped server, a frozen server, 50 concurrent calls, escape attempts, database permission attacks, disabling an upstream with SQL, stopping the database, requests without a key, revoking a key, disabling an agent, permission rules changing while agents are connected, the admin command, the database refusing a duplicate rate limit), then delete it, even if a test fails. The everyday stack and its data are never touched.
 - pytest is a development-only dependency; the Docker images don't include it.
 
 ## Container hardening
@@ -177,7 +190,8 @@ gateway/upstreams.py                 Connections to upstreams: reconnects, retri
 gateway/db.py                        PostgreSQL: settings copy, log-row queue, fail-closed limits
 gateway/auth.py                      API keys: the format, and the check in front of /mcp
 gateway/permissions.py               Permission rules: which agent may use which tool
-gateway/admin.py                     Admin command: agents, keys, and permission rules
+gateway/ratelimits.py                Rate limits: which limit applies to an agent and tool
+gateway/admin.py                     Admin command: agents, keys, permission rules, and rate limits
 gateway/Dockerfile                   Two-stage image, like the notes server's
 servers/notes/server.py              Notes MCP server
 servers/notes/Dockerfile             Two-stage image: uv installs the locked deps, slim runtime runs them

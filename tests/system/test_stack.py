@@ -283,6 +283,55 @@ def test_rule_changes_are_recorded_with_who_and_before_and_after():
     assert "test-runner" in listing and "delete_note" not in listing
 
 
+# --- rate limits --------------------------------------------------------------------------
+
+def test_the_gateway_loads_the_rate_limits():
+    # The gateway's own login can read the table: otherwise the load fails and it never starts.
+    assert "rate limits" in compose("logs", "gateway").stdout
+
+
+def test_limit_changes_are_recorded_with_who_and_before_and_after():
+    assert admin("limit", "test-runner", "notes", "add_note", "5/min").returncode == 0
+    assert admin("limit", "test-runner", "notes", "add_note", "10/min").returncode == 0
+    assert "Already 10/min" in admin("limit", "test-runner", "notes", "add_note", "10/min").stdout
+    assert admin("remove-limit", "test-runner", "notes", "add_note").returncode == 0
+    events = sql("select actor, action, before, after from events"
+                 " where subject_type = 'rate_limit' and subject_name = 'test-runner notes add_note'"
+                 " order by id").stdout.splitlines()
+    assert events == [
+        'system-test|rate_limit_created||{"per_minute": 5}',
+        'system-test|rate_limit_changed|{"per_minute": 5}|{"per_minute": 10}',
+        'system-test|rate_limit_removed|{"per_minute": 10}|',
+    ]
+    assert admin("limit", "test-runner", "200/min").returncode == 0
+    listing = admin("list-limits").stdout
+    assert "(overall)" in listing and "200" in listing and "add_note" not in listing
+    assert admin("remove-limit", "test-runner").returncode == 0
+
+
+def test_the_database_refuses_a_second_or_half_limit():
+    assert admin("limit", "test-runner", "200/min").returncode == 0
+    try:
+        # A second overall limit for the same agent: NULLS NOT DISTINCT makes the blanks equal.
+        second = sql("insert into rate_limits (agent_id, per_minute)"
+                     " select id, 300 from agents where name = 'test-runner'")
+        assert second.returncode != 0 and "duplicate key" in second.stderr
+        # An upstream without a tool: the "every tool on an upstream" limit we chose not to have.
+        half = sql("insert into rate_limits (agent_id, upstream_id, per_minute)"
+                   " select a.id, u.id, 5 from agents a, upstreams u where a.name = 'test-runner' and u.name = 'notes'")
+        assert half.returncode != 0 and "check constraint" in half.stderr
+    finally:
+        admin("remove-limit", "test-runner")
+
+
+def test_limit_commands_refuse_mistakes():
+    assert "No agent" in admin("limit", "nobody-here", "30/min").stderr
+    assert "No upstream" in admin("limit", "test-runner", "nope", "add_note", "5/min").stderr
+    assert "No limit" in admin("remove-limit", "test-runner", "notes", "no_such_tool").stderr
+    assert admin("limit", "test-runner", "notes", "5/min").returncode == 2  # upstream without a tool
+    assert admin("limit", "test-runner", "0/min").returncode == 2  # blocking is what deny is for
+
+
 # --- the gateway on a healthy stack --------------------------------------------------------
 
 async def test_lists_all_17_tools_with_prefixes():
@@ -464,7 +513,8 @@ def test_the_gateway_starts_with_an_upstream_down():
 # --- database ------------------------------------------------------------------------------
 
 def test_all_migrations_applied_and_rerunning_is_a_no_op():
-    assert sql("select count(*) from schema_migrations").stdout.strip() == "7"
+    migrations = len(list((ROOT / "db" / "migrations").glob("*.sql")))
+    assert sql("select count(*) from schema_migrations").stdout.strip() == str(migrations)
     rerun = compose("run", "--rm", "migrate")
     assert "Applying" not in rerun.stdout + rerun.stderr
 

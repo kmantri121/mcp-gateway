@@ -1,9 +1,9 @@
 """The gateway's PostgreSQL connection: the settings it reads and the log rows it writes.
 
-Settings (the list of upstreams, the active API keys, and the permission rules) are kept as a
-copy in memory and refreshed every 30 seconds, so a short database outage doesn't stop agents.
-Log rows go into an in-memory queue that a background task writes in batches, in order, so a
-call never waits on a write.
+Settings (the list of upstreams, the active API keys, the permission rules, and the
+rate-limit overrides) are kept as a copy in memory and refreshed every 30 seconds, so a
+short database outage doesn't stop agents. Log rows go into an in-memory queue that a
+background task writes in batches, in order, so a call never waits on a write.
 
 Both have limits. Past either one the gateway fails closed: it refuses calls rather than
 run on rules it can't trust or make calls it can't record.
@@ -30,6 +30,7 @@ import asyncpg
 
 from gateway.auth import KEY_START, ApiKey, hash_key
 from gateway.permissions import Permissions, Rule
+from gateway.ratelimits import Limit, Limits
 from gateway.upstreams import UpstreamConfig
 
 log = logging.getLogger("gateway.db")
@@ -65,6 +66,12 @@ _SELECT_KEYS = """
 _SELECT_RULES = """
     SELECT p.agent_id, u.name AS upstream, p.tool_name, p.effect
     FROM policies p JOIN upstreams u ON u.id = p.upstream_id
+"""
+
+# Overrides: an agent's overall limit (no upstream, no tool) or its limit on one tool.
+_SELECT_LIMITS = """
+    SELECT r.agent_id, u.name AS upstream, r.tool_name, r.per_minute
+    FROM rate_limits r LEFT JOIN upstreams u ON u.id = r.upstream_id
 """
 
 _INSERT_EVENT = """
@@ -149,6 +156,7 @@ class Database:
         self.upstreams: list[UpstreamConfig] = []
         self.keys: dict[bytes, ApiKey] = {}  # by SHA-256 hash; the keys themselves are never held
         self.permissions = Permissions()
+        self.limits = Limits()
         self._loaded_at: float | None = None  # time.monotonic() of the last good refresh
         self.queue = WriteQueue()
         self._stopping = anyio.Event()  # set on shutdown: write what's left, then return
@@ -164,8 +172,8 @@ class Database:
                 if self.pool is None:
                     self.pool = await self._connect()
                 await self.refresh()
-                log.info("database: connected, %d upstreams, %d active keys, %d rules",
-                         len(self.upstreams), len(self.keys), len(self.permissions))
+                log.info("database: connected, %d upstreams, %d active keys, %d rules, %d rate limits",
+                         len(self.upstreams), len(self.keys), len(self.permissions), len(self.limits))
                 return
             except Exception as exc:
                 log.warning("database: not ready (%s), retrying", _describe(exc))
@@ -173,13 +181,14 @@ class Database:
             delay = min(max(delay * 2, 1.0), BACKOFF_MAX_SECONDS)
 
     async def refresh(self) -> None:
-        # Repeatable read, so all three queries see the database at the same moment. PostgreSQL's
+        # Repeatable read, so all the queries see the database at the same moment. PostgreSQL's
         # default (read committed) gives each query its own moment, so an admin change landing
         # between two of them could be half-loaded.
         async with self.pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
             upstream_rows = await conn.fetch(_SELECT_UPSTREAMS)
             key_rows = await conn.fetch(_SELECT_KEYS)
             rule_rows = await conn.fetch(_SELECT_RULES)
+            limit_rows = await conn.fetch(_SELECT_LIMITS)
         self.upstreams = [UpstreamConfig(row["name"], row["url"]) for row in upstream_rows]
         self.keys = {
             bytes(row["key_hash"]): ApiKey(row["id"], row["key_prefix"], row["agent_id"], row["agent"])
@@ -187,6 +196,8 @@ class Database:
         }
         self.permissions = Permissions(
             Rule(row["agent_id"], row["upstream"], row["tool_name"], row["effect"]) for row in rule_rows)
+        self.limits = Limits(
+            Limit(row["agent_id"], row["upstream"], row["tool_name"], row["per_minute"]) for row in limit_rows)
         if not self.up and self._loaded_at is not None:
             log.info("database: back up")
         self._loaded_at = time.monotonic()
