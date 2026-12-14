@@ -3,6 +3,7 @@ tools. No Docker: upstreams are fakes."""
 
 import logging
 import time
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import anyio
@@ -12,11 +13,12 @@ from mcp.types import CallToolRequestParams, CallToolResult, TextContent, Tool, 
 
 from gateway import server
 from gateway.audit import AuditRow
+from gateway.idempotency import read_claim
 from gateway.auth import ApiKey
 from gateway.db import Database
 from gateway.permissions import Permissions, Rule
 from gateway.ratelimits import Buckets, Limit, Limits
-from gateway.upstreams import OutcomeUnknown, UpstreamConfig, Upstreams
+from gateway.upstreams import OutcomeUnknown, UpstreamConfig, Upstreams, UpstreamUnavailable
 
 pytestmark = pytest.mark.anyio
 
@@ -112,14 +114,33 @@ def notes(monkeypatch, fake_redis):
     db = Database()
     db.upstream_ids = {"notes": 7}
     db.started_rows, db.started_fails = [], False
+    db.idem = {}  # the idempotency_keys table: (agent_id, key) -> row
 
-    async def save_started(row):  # stands in for the insert that waits on PostgreSQL
+    async def save_started(row, key=None, request_hash=None):  # the transaction that waits on PostgreSQL
         if db.started_fails:
             raise ConnectionRefusedError("database down")
+        if key is not None:
+            if (row.agent_id, key) in db.idem:
+                return read_claim(db.idem[(row.agent_id, key)], request_hash)
+            db.idem[(row.agent_id, key)] = {"request_hash": request_hash, "call_id": row.call_id, "status": "running",
+                                            "result": None, "created_at": datetime.now(timezone.utc)}
         db.started_rows.append(row)
         client.steps.append(f"started {row.tool_name}")
 
-    db.save_started = save_started
+    async def key_claim(agent_id, key, request_hash):
+        row = db.idem.get((agent_id, key))
+        return None if row is None else read_claim(row, request_hash)
+
+    async def finish_key(agent_id, key, call_id, status, saved):
+        row = db.idem.get((agent_id, key))
+        if row and row["call_id"] == call_id:
+            row.update(status=status, result=saved)
+
+    async def release_key(agent_id, key, call_id):
+        if db.idem.get((agent_id, key), {}).get("call_id") == call_id:
+            del db.idem[(agent_id, key)]
+
+    db.save_started, db.key_claim, db.finish_key, db.release_key = save_started, key_claim, finish_key, release_key
     monkeypatch.setattr(server, "db", db)
     monkeypatch.setattr(server, "buckets", Buckets(client=fake_redis))
     return client
@@ -229,8 +250,9 @@ async def test_redis_down_lets_the_call_through(notes, fake_redis):
 
 # --- the audit log on the call path -------------------------------------------------------
 
-def call(name, arguments=None, agent=BOT):
-    return server.call_tool(as_agent(agent), CallToolRequestParams(name=name, arguments=arguments or {}))
+def call(name, arguments=None, agent=BOT, key=None):
+    meta = None if key is None else {"idempotency-key": key}
+    return server.call_tool(as_agent(agent), CallToolRequestParams(name=name, arguments=arguments or {}, _meta=meta))
 
 
 async def test_a_read_only_call_is_audited_after_it_runs_with_no_started_row(notes):
@@ -344,3 +366,127 @@ async def test_secrets_never_reach_the_audit_row(notes):
     (row,) = audited()
     assert row.arguments == {"text": "key [redacted] here", "api_key": "[redacted]"}
     assert server.db.started_rows[0].arguments == row.arguments
+
+
+# --- idempotency keys ---------------------------------------------------------------------
+
+async def test_a_retry_with_the_same_key_gets_the_first_answer_and_is_not_sent(notes):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    first = await call("notes__add_note", {"text": "hi"}, key="k1")
+    again = await call("notes__add_note", {"text": "hi"}, key="k1")
+    assert notes.calls == ["add_note"]  # sent once
+    assert again.model_dump() == first.model_dump()
+    full = [r for r in audited()]
+    assert [r.decision for r in full] == ["allowed", "allowed"]
+    assert "saved result; not sent again" in full[1].reason and full[1].call_id is None
+    assert len(server.db.started_rows) == 1  # the retry saved no started row
+
+
+async def test_without_a_key_every_call_is_sent(notes):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    await call("notes__add_note", {"text": "hi"})
+    await call("notes__add_note", {"text": "hi"})
+    assert notes.calls == ["add_note", "add_note"]
+
+
+async def test_keys_belong_to_one_agent(notes):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"), Rule(OTHER_BOT, "notes", "add_note", "allow"))
+    await call("notes__add_note", {"text": "hi"}, key="k1")
+    await call("notes__add_note", {"text": "hi"}, agent=OTHER_BOT, key="k1")
+    assert notes.calls == ["add_note", "add_note"]
+
+
+async def test_reads_ignore_keys(notes):
+    set_rules()
+    await call("notes__search_notes", {"query": "x"}, key="k1")
+    await call("notes__search_notes", {"query": "x"}, key="k1")
+    assert notes.calls == ["search_notes", "search_notes"] and server.db.idem == {}
+
+
+async def test_the_same_key_for_a_different_call_is_refused(notes):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    await call("notes__add_note", {"text": "hi"}, key="k1")
+    other = await call("notes__add_note", {"text": "bye"}, key="k1")
+    assert other.is_error and other.structured_content == {"error": "idempotency_key_reused"}
+    assert notes.calls == ["add_note"]
+
+
+def fail_once(notes, error, monkeypatch):
+    """The upstream's next call ends with this error, as gateway/upstreams.py would raise it."""
+    upstream = server.upstreams._by_name["notes"]
+    original = upstream.call_tool
+
+    async def failing(name, arguments):
+        notes.calls.append(name)
+        monkeypatch.setattr(upstream, "call_tool", original)
+        raise error
+
+    monkeypatch.setattr(upstream, "call_tool", failing)
+
+
+async def test_a_retry_after_an_unknown_outcome_is_refused_not_resent(notes, monkeypatch):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    fail_once(notes, OutcomeUnknown("Lost the connection. The call may or may not have run."), monkeypatch)
+    await call("notes__add_note", {"text": "hi"}, key="k1")
+    retry = await call("notes__add_note", {"text": "hi"}, key="k1")
+    assert retry.structured_content == {"error": "outcome_unknown"} and "may or may not have run" in retry.content[0].text
+    assert notes.calls == ["add_note"]
+
+
+async def test_a_retry_after_the_call_did_not_run_is_sent(notes, monkeypatch):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    fail_once(notes, UpstreamUnavailable("Upstream 'notes' is unavailable. The call did not run."), monkeypatch)
+    await call("notes__add_note", {"text": "hi"}, key="k1")
+    retry = await call("notes__add_note", {"text": "hi"}, key="k1")
+    assert not retry.is_error and notes.calls == ["add_note", "add_note"]
+
+
+async def test_a_saved_error_is_given_again(notes):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    notes.error = MCPError(code=-32602, message="text is required")
+    for _ in range(2):
+        with pytest.raises(MCPError, match="text is required"):
+            await call("notes__add_note", {}, key="k1")
+    assert notes.calls == ["add_note"]
+
+
+async def test_a_retry_waits_for_the_first_call_and_shares_its_answer(notes):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    release = anyio.Event()
+    original = notes.call_tool
+
+    async def slow(name, arguments):
+        await release.wait()
+        return await original(name, arguments)
+
+    notes.call_tool = slow
+    answers = []
+
+    async def one():
+        answers.append(await call("notes__add_note", {"text": "hi"}, key="k1"))
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(one)
+            await anyio.sleep(0.05)  # the first holds the key
+            tg.start_soon(one)
+            await anyio.sleep(0.3)  # the retry is waiting
+            release.set()
+    assert notes.calls == ["add_note"]
+    assert answers[0].model_dump() == answers[1].model_dump()
+
+
+async def test_a_call_left_running_by_a_crash_counts_as_unknown(notes):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    await call("notes__add_note", {"text": "hi"}, key="k1")
+    row = server.db.idem[(BOT, "k1")]
+    row.update(status="running", result=None, created_at=datetime.now(timezone.utc) - timedelta(minutes=5))
+    retry = await call("notes__add_note", {"text": "hi"}, key="k1")
+    assert retry.structured_content == {"error": "outcome_unknown"} and notes.calls == ["add_note"]
+
+
+@pytest.mark.parametrize("bad", ["", "x" * 256, 42, "a\x00b"])
+async def test_a_bad_key_is_refused_before_anything_is_sent(notes, bad):
+    set_rules(Rule(BOT, "notes", "add_note", "allow"))
+    result = await call("notes__add_note", {"text": "hi"}, key=bad)
+    assert result.structured_content == {"error": "invalid_idempotency_key"} and notes.calls == []

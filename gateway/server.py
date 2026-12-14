@@ -10,27 +10,32 @@ for the database; after that it rides out short outages on its in-memory copy.
 Each agent sees and can call only the tools its permissions allow (gateway/permissions.py),
 and each call it's allowed is then checked against its rate limits (gateway/ratelimits.py).
 Every call gets an audit row (gateway/audit.py), and a call to a tool that isn't read-only
-is only sent once its "started" row is saved.
+is only sent once its "started" row is saved. Such a call may carry an idempotency key, so a
+retry is never sent twice (gateway/idempotency.py).
 """
 
+import json
 import logging
 import os
-from collections.abc import AsyncIterator
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 
 import anyio
 import uvicorn
 from mcp.server.lowlevel import Server
-from mcp.shared.exceptions import MCPError
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, TextContent, Tool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from gateway import idempotency
 from gateway.audit import AuditRow, redact
 from gateway.auth import ApiKey, RequireApiKey
+from gateway.idempotency import BadKey, Claim
 from gateway.db import Database
 from gateway.ratelimits import Buckets
 from gateway.upstreams import SEPARATOR, OutcomeUnknown, Upstreams, UpstreamUnavailable
@@ -98,8 +103,73 @@ def _error(text: str) -> CallToolResult:
     return CallToolResult(is_error=True, content=[TextContent(type="text", text=text)])
 
 
-def _before_send(caller: ApiKey, audit: AuditRow):
-    """The last checks before a call is sent: the rate limit, then the "started" row."""
+@dataclass
+class _Key:
+    """A call's idempotency key, if it has one."""
+    key: str | None
+    request_hash: bytes | None
+    claimed: bool = False  # this call holds the key, so it records the outcome there
+
+
+def _refusal(text: str, error: str) -> CallToolResult:
+    result = _error(text)
+    result.structured_content = {"error": error}
+    return result
+
+
+async def _answer_retry(caller: ApiKey, audit: AuditRow, key: _Key, claim: Claim) -> CallToolResult:
+    """Another call already holds this key. Wait for it if it's running, then answer from it.
+    Nothing is sent."""
+    audit.call_id = None  # no "started" row: this call never goes to the upstream
+    with anyio.move_on_after(idempotency.WAIT_SECONDS):
+        while claim is not None and claim.state == "running":
+            await anyio.sleep(idempotency.POLL_SECONDS)
+            claim = await db.key_claim(caller.agent_id, key.key, key.request_hash)
+    if claim is None:  # the first call was released: it didn't run
+        audit.finish("denied", reason="idempotency key: the earlier call didn't run; not sent")
+        return _refusal("The earlier call with this idempotency key didn't run. Send it again.", "not_run")
+    first = f"call {claim.call_id}"
+    if claim.state == "mismatch":
+        audit.finish("denied", reason=f"idempotency key already used by {first} for a different call")
+        return _refusal("This idempotency key was already used for a different call. Use a new key.",
+                        "idempotency_key_reused")
+    if claim.state == "unknown":
+        audit.finish("denied", reason=f"idempotency key: {first} has an unknown outcome; not sent")
+        return _refusal("The call with this idempotency key may or may not have run, so it isn't sent again. "
+                        "Check whether it happened, then use a new key if needed.", "outcome_unknown")
+    if claim.state == "running":
+        audit.finish("denied", reason=f"idempotency key: {first} is still running; not sent")
+        return _refusal("A call with this idempotency key is still running. Try again shortly.", "in_progress")
+    # Done: the same answer again, without sending the call.
+    reason = f"idempotency key: answered with {first}'s saved result; not sent again"
+    if "error" in claim.saved:
+        audit.finish("allowed", "tool_error", reason)
+        idempotency.replay(claim.saved)  # raises the saved error
+    result = idempotency.replay(claim.saved)
+    audit.finish("allowed", "tool_error" if result.is_error else "ok", reason)
+    return result
+
+
+async def _settle_key(caller: ApiKey, audit: AuditRow, key: _Key, status: str | None,
+                      result: CallToolResult | None = None, error: MCPError | None = None) -> None:
+    """Record the outcome on the key: done (with the answer), unknown, or released (status None:
+    the call didn't run). If the database is down, the key stays "running" and later counts as
+    unknown, so a retry is refused, never sent twice."""
+    if not key.claimed:
+        return
+    try:
+        if status is None:
+            await db.release_key(caller.agent_id, key.key, audit.call_id)
+        else:
+            saved = json.dumps(idempotency.to_saved(result, error)) if status == "done" else None
+            await db.finish_key(caller.agent_id, key.key, audit.call_id, status, saved)
+    except Exception as exc:
+        log.error("couldn't record the outcome for the idempotency key of call %s: %s", audit.call_id, exc)
+
+
+def _before_send(caller: ApiKey, audit: AuditRow, key: _Key):
+    """The last checks before a call is sent: the rate limit, then the "started" row (claiming
+    the idempotency key, if there is one)."""
     async def before_send(upstream: str, tool: Tool) -> CallToolResult | None:
         agent, name = caller.agent_id, f"{upstream}{SEPARATOR}{tool.name}"
         refusal = await buckets.take(agent, upstream, tool.name,
@@ -117,11 +187,14 @@ def _before_send(caller: ApiKey, audit: AuditRow):
         if not (tool.annotations is not None and tool.annotations.read_only_hint is True):
             audit.call_id = uuid.uuid4()
             try:
-                await db.save_started(audit.started())
+                claim = await db.save_started(audit.started(), key.key, key.request_hash)
             except Exception as exc:
                 log.error("couldn't save the started row for %s by %s, not sent: %s", name, _who(caller), exc)
                 audit.finish("denied", reason="couldn't save the started row; not sent")
                 return _error("The gateway couldn't record this call, so it was not sent. Try again shortly.")
+            if claim is not None:
+                return await _answer_retry(caller, audit, key, claim)
+            key.claimed = key.key is not None
         audit.sent = True
         return None
     return before_send
@@ -140,31 +213,47 @@ async def call_tool(ctx, params: CallToolRequestParams) -> CallToolResult:
     if reason := db.refuse_reason():
         db.record(audit.finish("denied", reason=f"gateway: {reason}"))
         return _error(f"The gateway can't verify access right now ({reason}). The call was not sent. Try again shortly.")
+    try:
+        key_text = idempotency.key_from_meta(params.meta)
+    except BadKey as exc:
+        db.record(audit.finish("denied", reason="invalid idempotency key"))
+        return _refusal(str(exc), "invalid_idempotency_key")
+    key = _Key(key_text, idempotency.request_hash(params.name, arguments) if key_text else None)
     log.info("call %s by %s", params.name, _who(caller))
     try:
         result = await upstreams.call_tool(params.name, arguments, _may_call(caller, audit),
-                                           _before_send(caller, audit) if caller else None)
+                                           _before_send(caller, audit, key) if caller else None)
     except MCPError as exc:
-        if audit.sent:  # the upstream's own error answer
-            db.record(audit.finish("allowed", "tool_error", exc.error.message))
+        if audit.decision is not None:  # a retry, answered with the first call's saved error
+            pass
+        elif audit.sent:  # the upstream's own error answer
+            audit.finish("allowed", "tool_error", exc.error.message)
+            await _settle_key(caller, audit, key, "done", error=exc)
         else:  # an unknown tool, or a denied one
-            db.record(audit.finish("denied", reason=audit.reason or "unknown tool"))
+            audit.finish("denied", reason=audit.reason or "unknown tool")
+        db.record(audit)
         raise
     except UpstreamUnavailable as exc:
         # Sent but rejected unrun, or never sent because the upstream was already down.
-        db.record(audit.finish("allowed", "unavailable", str(exc)) if audit.sent
-                  else audit.finish("denied", reason="upstream unavailable; not sent"))
+        if audit.sent:
+            audit.finish("allowed", "unavailable", str(exc))
+            await _settle_key(caller, audit, key, None)  # it didn't run, so a retry may send it
+        else:
+            audit.finish("denied", reason="upstream unavailable; not sent")
+        db.record(audit)
         return _error(str(exc))
     except OutcomeUnknown as exc:
         db.record(audit.finish("allowed", "unknown", str(exc)))
+        await _settle_key(caller, audit, key, "unknown")
         return _error(str(exc))
     except BaseException:
         # Cancelled (say, the gateway is stopping) or a bug: the outcome isn't known.
         if audit.sent:
             db.record(audit.finish("allowed", "unknown", "the gateway stopped waiting for the answer"))
         raise
-    if audit.decision is None:  # not refused by a last check, so it ran
+    if audit.decision is None:  # not refused or answered by a last check, so it ran
         audit.finish("allowed", "tool_error" if result.is_error else "ok")
+        await _settle_key(caller, audit, key, "done", result=result)
     db.record(audit)
     return result
 

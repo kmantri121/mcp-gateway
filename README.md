@@ -4,7 +4,7 @@ A gateway that sits between AI agents and the MCP servers they use, so every too
 
 ## Status
 
-Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstream MCP servers, and a regression suite guards all of it. Phase 2 (access control) so far: settings in PostgreSQL, API keys, per-agent permissions, rate limits in Redis, and a tamper-evident audit log. Idempotency keys are next. See the timeline in [PLAN.md](PLAN.md).
+Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstream MCP servers, and a regression suite guards all of it. Phase 2 (access control) is done too: settings in PostgreSQL, API keys, per-agent permissions, rate limits in Redis, a tamper-evident audit log, and idempotency keys. Next: making it work with any MCP server (Phase 2b). See the timeline in [PLAN.md](PLAN.md).
 
 | Component | State |
 | --- | --- |
@@ -13,7 +13,7 @@ Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstrea
 | Filesystem MCP server (`servers/filesystem`) | Running in Docker behind Supergateway, limited to an `exports` volume, reachable only through the gateway |
 | PostgreSQL (`db/`) | Running in Docker; the gateway reads its upstream list from it and records upstreams going down and up |
 | Redis | Running in Docker, memory only; holds the rate-limit buckets |
-| Tests (`tests/`) | 152 fast tests and 42 full-system tests, all passing |
+| Tests (`tests/`) | 170 fast tests and 45 full-system tests, all passing |
 
 ## Requirements
 
@@ -95,6 +95,20 @@ A call to a tool that isn't read-only is only sent once its "started" row is sav
 docker compose run --rm admin verify-audit
 ```
 
+### What kinds of MCP server work
+
+Any MCP server reachable over Streamable HTTP, added as a row in `upstreams`; nothing in the gateway is specific to notes or files. Known limits, being worked on in order (see PLAN.md, Phase 2b): only the first page of a server's tool list is read; a server that needs its own credentials can't be added yet; only tools pass through, not resources or prompts; a server's questions in the middle of a call don't reach the agent. A server that only speaks stdio needs an adapter in front, as Filesystem has.
+
+### Idempotency keys
+
+An agent that may retry a write can send a key in the call's `_meta`, and the same key with each retry:
+
+```python
+await client.call_tool("notes__add_note", {"text": "Buy milk"}, meta={"idempotency-key": "add-milk-7f3a"})
+```
+
+The gateway sends a call with a given key at most once, whatever the upstream. A retry gets the first call's answer (waiting for it if it's still running), and is refused if the first call's outcome is unknown, because it may have run. The same key with different arguments is refused as a mistake. Keys count for 24 hours, and read-only tools ignore them.
+
 `GET http://localhost:8000/health` shows whether each upstream is connected, for example `{"status": "ok", "upstreams": {"notes": "up", "fs": "up"}, "database": {"status": "up", "settings_age_seconds": 12, "queued_rows": 0}, "redis": "up"}`.
 
 - `docker compose down` stops everything and keeps saved notes and exported files.
@@ -175,8 +189,9 @@ docker compose exec postgres psql -U migrator -d gateway
 | `policies` | Allow or deny per agent, upstream, and tool (blank tool: all of them). Deny beats allow |
 | `audit_log` | One row per agent call, including denials and failures, with secrets blanked. Large arguments are stored as size plus hash. Each row stores the previous row's hash, so `admin verify-audit` finds any edit. A write also gets a "started" row before it's sent |
 | `events` | Every change, by a person or detected by the gateway (for example an upstream going down) |
+| `idempotency_keys` | Each idempotency key in use, its call's status, and the saved answer, for 24 hours |
 
-- **Two logins.** `migrator` owns the tables and is used only for migrations. `gateway` can read the settings tables and only add rows to `audit_log` and `events`: the database refuses any change or delete, so the logs can't be erased even through a compromised gateway.
+- **Two logins.** `migrator` owns the tables and is used only for migrations. `gateway` can read the settings tables and only add rows to `audit_log` and `events`: the database refuses any change or delete, so the logs can't be erased even through a compromised gateway. The one table it may change is `idempotency_keys`, which isn't a log.
 - **Migrations** are plain SQL files in `db/migrations`, run in order by [dbmate](https://github.com/amacneil/dbmate). Each has an `up` and a `down` part. After every run dbmate writes the full current schema to `db/schema.sql`.
   - Run pending migrations: `docker compose run --rm migrate`
   - Undo the latest one: `docker compose run --rm migrate rollback`
@@ -190,8 +205,8 @@ uv run pytest            # fast tests: a few seconds, no Docker
 uv run pytest -m system  # full-system tests: about 9 minutes
 ```
 
-- **Fast tests** (`tests/test_*.py`) check each piece on its own: the notes server (run in-process with a temporary file), tool naming, routing, the retry, timeout, and health-check rules, adding and removing upstreams while running (with a fake upstream connection), the database layer's copy, queue, and fail-closed limits (with a fake connection pool), the API-key check and key format, the permission rules and how the gateway applies them, which rate limit applies and how the admin command reads it, and the audit log's redaction, hash chain, and "started" rows.
-- **Full-system tests** (`tests/system/`) start a throwaway copy of the whole stack (Compose project `mcp-gateway-test`, gateway on port 18000, fresh volumes and random passwords), check that healthy upstreams keep their connections, replay real failures (restarts, a stopped server, a frozen server, 50 concurrent calls, escape attempts, database permission attacks, disabling an upstream with SQL, stopping the database, requests without a key, revoking a key, disabling an agent, permission rules changing while agents are connected, the admin command, the database refusing a duplicate rate limit, every call reaching the audit log, `verify-audit` catching an edited and a deleted row, and killing the gateway mid-write), then delete it, even if a test fails. The everyday stack and its data are never touched.
+- **Fast tests** (`tests/test_*.py`) check each piece on its own: the notes server (run in-process with a temporary file), tool naming, routing, the retry, timeout, and health-check rules, adding and removing upstreams while running (with a fake upstream connection), the database layer's copy, queue, and fail-closed limits (with a fake connection pool), the API-key check and key format, the permission rules and how the gateway applies them, which rate limit applies and how the admin command reads it, the audit log's redaction, hash chain, and "started" rows, and idempotency keys.
+- **Full-system tests** (`tests/system/`) start a throwaway copy of the whole stack (Compose project `mcp-gateway-test`, gateway on port 18000, fresh volumes and random passwords), check that healthy upstreams keep their connections, replay real failures (restarts, a stopped server, a frozen server, 50 concurrent calls, escape attempts, database permission attacks, disabling an upstream with SQL, stopping the database, requests without a key, revoking a key, disabling an agent, permission rules changing while agents are connected, the admin command, the database refusing a duplicate rate limit, every call reaching the audit log, `verify-audit` catching an edited and a deleted row, killing the gateway mid-write, and retried and simultaneous writes with one idempotency key), then delete it, even if a test fails. The everyday stack and its data are never touched.
 - pytest is a development-only dependency; the Docker images don't include it.
 
 ## Container hardening

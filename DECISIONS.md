@@ -72,12 +72,13 @@ Your Mac
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
 - All five containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB; Redis 64 MB).
 - The gateway checks both upstreams every 10 seconds by asking for their tool list (a ping until 6 Dec; see section 13).
-- Regression tests: `uv run pytest` (152 fast tests, a few seconds) and `uv run pytest -m system` (42 full-system tests, about 9 minutes, on a throwaway copy of the stack).
+- Regression tests: `uv run pytest` (170 fast tests, a few seconds) and `uv run pytest -m system` (45 full-system tests, about 9 minutes, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
 - PostgreSQL uses about 23 MB of its 384 MB cap; Redis about 27 MB of its 64 MB.
 - Every request needs an API key (`Authorization: Bearer gw_...`); keys are made with `docker compose run --rm admin`.
 - Every call is written to `audit_log`, secrets blanked, in one hash chain; `admin verify-audit` checks it. A write is sent only after its "started" row is saved.
-- Not built yet: idempotency keys (next in Phase 2, access control).
+- Idempotency keys: an agent may send `idempotency-key` in a write's `_meta`; a retry with it is never sent twice, for any upstream.
+- Phase 2 is done. Next: Phase 2b, any MCP server (all tool pages, upstream credentials, resources and prompts, questions mid-call).
 
 ---
 
@@ -473,6 +474,7 @@ Decided one question at a time and built 23 Oct 2026. The gateway started using 
 | `rate_limits` | Calls per minute for one agent, overall or on one tool (added 13 Dec) | Only overrides; no row means the defaults. Upstream and tool both set or both blank |
 | `audit_log` | Every agent request, including denials and failures | Append-only; secrets blanked; large arguments stored as size plus hash; each row hashes the one before (since 13 Dec) |
 | `events` | Every change, by a person or detected by the gateway | Append-only; who, what, why, before and after |
+| `idempotency_keys` | Keys in use, their call's status, the saved answer (added 14 Dec) | The gateway may update and delete these (not a log); 24 hours |
 
 - **Why SHA-256 for keys, not bcrypt:** bcrypt is slow on purpose to protect guessable human passwords. API keys are long and random, so they can't be guessed, and a fast hash lets the gateway look a key up on every call.
 - **Current state vs history:** `disabled_at` answers "is it blocked now?" quickly; the `events` table keeps every change, so nothing is overwritten.
@@ -751,7 +753,8 @@ Standard choices, approved together:
 - **Interview line:** "Exactly-once across a timeout is impossible without the server's help, so the gateway does what it can for every server: it deduplicates retries by key, returns the first result, and refuses to resend a call whose outcome is unknown."
 
 ### Idempotency keys: where results are kept (14 Dec)
-- **PostgreSQL.** The key goes on the write's "started" row, which the call already waits for, and a unique index on agent plus key lets only one copy through, even across two gateways. Results go in a small new table.
+- **PostgreSQL.** The key is claimed in the same transaction as the write's "started" row, which the call already waits for, and a primary key on agent plus key lets only one copy through, even across two gateways. Keys and saved results live in their own table, `idempotency_keys`.
+- **Changed while building:** the plan was a column on the "started" row, but a key's row changes (running, then done) and is deleted after 24 hours, and audit rows never change. So the gateway's login may update and delete `idempotency_keys`, and still only add to the logs.
 - **Why:** it survives restarts, and it adds no extra round trip to a write.
 - **Option considered:** Redis. Faster, but ours keeps nothing after a restart, so a retry after one could be sent twice.
 - **Interview line:** "The key rides on the 'started' row the write already waits for, and a unique index lets one copy through, so two gateways can't both send it."
@@ -768,5 +771,5 @@ Standard choices, approved together:
 
 Phase 2, access control. Each will be added here once decided.
 
-- Nothing open. Next: build idempotency keys (decided 14 Dec, above).
+- Credentials for upstreams: where the secrets are stored and how they reach the upstream (Phase 2b).
 

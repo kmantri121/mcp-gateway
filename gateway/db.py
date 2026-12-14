@@ -35,6 +35,7 @@ import asyncpg
 
 from gateway.audit import FIRST_PREV_HASH, AuditRow, chain_hash
 from gateway.auth import KEY_START, ApiKey, hash_key
+from gateway.idempotency import KEEP_HOURS, Claim, read_claim
 from gateway.permissions import Permissions, Rule
 from gateway.ratelimits import Limit, Limits
 from gateway.upstreams import UpstreamConfig
@@ -97,6 +98,29 @@ CHAIN_LOCK = 7_200_001
 _LOCK_CHAIN = "SELECT pg_advisory_xact_lock($1)"
 # "Started" rows have no hash, so this is the last full row. The primary key index makes it quick.
 _LAST_HASH = "SELECT row_hash FROM audit_log WHERE row_hash IS NOT NULL ORDER BY id DESC LIMIT 1"
+
+# Claim a key: a new row, or take over one older than 24 hours. Returns nothing if the key is
+# in use. Two gateways claiming at once: the second waits for the first's transaction, then
+# sees the conflict, so only one wins.
+_CLAIM_KEY = f"""
+    INSERT INTO idempotency_keys (agent_id, key, request_hash, call_id) VALUES ($1, $2, $3, $4)
+    ON CONFLICT (agent_id, key) DO UPDATE
+        SET request_hash = EXCLUDED.request_hash, call_id = EXCLUDED.call_id, status = 'running',
+            result = NULL, created_at = now(), finished_at = NULL
+        WHERE idempotency_keys.created_at < now() - interval '{KEEP_HOURS} hours'
+    RETURNING true
+"""
+_SELECT_KEY = """
+    SELECT request_hash, call_id, status, result::text AS result, created_at
+    FROM idempotency_keys WHERE agent_id = $1 AND key = $2
+"""
+# Only the call that claimed the key may finish or release it (a later claim has a new call_id).
+_FINISH_KEY = """
+    UPDATE idempotency_keys SET status = $4, result = $5::jsonb, finished_at = now()
+    WHERE agent_id = $1 AND key = $2 AND call_id = $3
+"""
+_RELEASE_KEY = "DELETE FROM idempotency_keys WHERE agent_id = $1 AND key = $2 AND call_id = $3"
+_DELETE_OLD_KEYS = f"DELETE FROM idempotency_keys WHERE created_at < now() - interval '{KEEP_HOURS} hours'"
 
 
 def _connect() -> "asyncpg.Pool":
@@ -230,6 +254,7 @@ class Database:
             await anyio.sleep(REFRESH_SECONDS)
             try:
                 await self.refresh()
+                await self.pool.execute(_DELETE_OLD_KEYS)  # keys older than 24 hours count no more
             except Exception as exc:
                 if self.up:
                     log.warning("database: down (%s), using the copy from %.0fs ago",
@@ -308,10 +333,30 @@ class Database:
                     prev = row_hash
                 await conn.executemany(_INSERT_AUDIT, rows)
 
-    async def save_started(self, row: AuditRow) -> None:
-        """Save a "started" row now, and return only once PostgreSQL has it. Raises if it can't."""
+    async def save_started(self, row: AuditRow, key: str | None = None, request_hash: bytes | None = None) -> Claim | None:
+        """Save a "started" row now, and return only once PostgreSQL has it. Raises if it can't.
+
+        With an idempotency key, claim it in the same transaction. If another call already
+        has it, save nothing and return what that call left (gateway/idempotency.py).
+        """
         # No lock and no chain: concurrent calls save theirs in parallel.
-        await self.pool.execute(_INSERT_AUDIT, *row.fields(), None, None)
+        async with self.pool.acquire() as conn, conn.transaction():
+            if key is not None and not await conn.fetchval(_CLAIM_KEY, row.agent_id, key, request_hash, row.call_id):
+                return read_claim(await conn.fetchrow(_SELECT_KEY, row.agent_id, key), request_hash)
+            await conn.execute(_INSERT_AUDIT, *row.fields(), None, None)
+        return None
+
+    async def key_claim(self, agent_id: int, key: str, request_hash: bytes) -> Claim | None:
+        """A key's current state, for a retry waiting on the first call. None if it was released."""
+        row = await self.pool.fetchrow(_SELECT_KEY, agent_id, key)
+        return None if row is None else read_claim(row, request_hash)
+
+    async def finish_key(self, agent_id: int, key: str, call_id, status: str, saved: str | None) -> None:
+        await self.pool.execute(_FINISH_KEY, agent_id, key, call_id, status, saved)
+
+    async def release_key(self, agent_id: int, key: str, call_id) -> None:
+        """The call didn't run, so a retry may send it."""
+        await self.pool.execute(_RELEASE_KEY, agent_id, key, call_id)
 
     def record(self, row: Event | AuditRow) -> None:
         if not self.queue.put(row):

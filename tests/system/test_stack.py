@@ -481,6 +481,54 @@ async def test_a_crash_mid_write_leaves_a_started_row_with_no_result():
     assert "started but have no result" in report.stdout and "notes__add_note" in report.stdout, report.stdout
 
 
+# --- idempotency keys ---------------------------------------------------------------------
+
+async def notes_with(gw, marker):
+    found = await gw.call_tool("notes__search_notes", {"query": marker})
+    return len(found.structured_content["result"])
+
+
+async def test_a_retried_write_with_a_key_runs_once_and_gets_the_same_answer():
+    marker = "idempotent marker 3307"
+    async with gateway() as gw:
+        args, meta = {"text": marker}, {"idempotency-key": "add-3307"}
+        first = await gw.call_tool("notes__add_note", args, meta=meta)
+        again = await gw.call_tool("notes__add_note", args, meta=meta)
+        assert not first.is_error and again.structured_content == first.structured_content
+        assert await notes_with(gw, marker) == 1
+        other = await gw.call_tool("notes__add_note", {"text": "something else"}, meta=meta)
+        assert other.is_error and other.structured_content == {"error": "idempotency_key_reused"}
+    reasons = sql("select reason from audit_log where reason like 'idempotency key%' order by id").stdout
+    assert "saved result; not sent again" in reasons and "for a different call" in reasons
+
+
+async def test_simultaneous_calls_with_one_key_send_it_once():
+    # The database's unique key on (agent, key) lets exactly one through; the rest wait and share its answer.
+    marker = "idempotent burst 8812"
+    async with gateway() as gw:
+        answers = []
+
+        async def add():
+            answers.append(await gw.call_tool("notes__add_note", {"text": marker}, meta={"idempotency-key": "burst-8812"}))
+
+        async with anyio.create_task_group() as tg:
+            for _ in range(10):
+                tg.start_soon(add)
+        assert len({json.dumps(a.structured_content, sort_keys=True) for a in answers}) == 1
+        assert not answers[0].is_error
+        assert await notes_with(gw, marker) == 1
+
+
+async def test_a_key_counts_for_24_hours():
+    marker = "idempotent expiry 4410"
+    async with gateway() as gw:
+        meta = {"idempotency-key": "expiry-4410"}
+        await gw.call_tool("notes__add_note", {"text": marker}, meta=meta)
+        sql("update idempotency_keys set created_at = now() - interval '25 hours' where key = 'expiry-4410'")
+        await gw.call_tool("notes__add_note", {"text": marker}, meta=meta)  # a new call now
+        assert await notes_with(gw, marker) == 2
+
+
 # --- rate limits in Redis -----------------------------------------------------------------
 
 def agent_with_key(name, *limits):

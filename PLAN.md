@@ -28,7 +28,8 @@ Phases run in order; each item gets its date when it's done.
 | Phase | What it delivers | Status |
 | --- | --- | --- |
 | 1. Gateway core | Two upstreams in Docker, the gateway routing between them, the database schema | Done 23 Oct |
-| 2. Access control | Settings in PostgreSQL, API keys, permissions, rate limits, audit log, idempotency keys | In progress |
+| 2. Access control | Settings in PostgreSQL, API keys, permissions, rate limits, audit log, idempotency keys | Done 14 Dec |
+| 2b. Any MCP server | Every page of tools, credentials for upstreams, then resources, prompts, and questions mid-call | Not started |
 | 3. Testing and CI | Unit, integration, and concurrency tests; GitHub Actions | Partly done early |
 | 4. Deploy and measure | EC2 with HTTPS, a k6 load test, the final README | Not started |
 | Later | Kafka audit service, Kubernetes, OAuth | Not started |
@@ -68,9 +69,19 @@ Design questions: Why prefix tool names by server? What should listing tools ret
   - [x] Crash safety: a call to any tool that isn't read-only is sent only after its "started" row is saved; tested by killing the gateway mid-call, after which `verify-audit` listed the call as "may or may not have run" (13 Dec)
 - [x] Timeouts on every upstream call, so one slow server cannot hang an agent
   - [x] Done in Phase 1 (22 Oct): the gateway's own 30-second timer on every forwarded call; tested with a frozen server, which gave up after 30.03 s
-- [ ] Idempotency keys for the notes server: the gateway gives each call a unique key, and the notes server saves "key done" in the same atomic write as the change, so a retry after an unknown outcome returns the first result instead of acting twice (the Filesystem server can't do this, so its calls are never retried blindly)
+- [x] Idempotency keys: an agent may send a key with a write and reuse it on retry; the gateway claims it in PostgreSQL with the call's "started" row, so a retry waits for the first call, gets its saved answer, or, if the outcome is unknown, is refused instead of resent. Works for every upstream, with no change to it (14 Dec; first planned as notes-server-only, see DECISIONS.md)
 
 Design questions: What goes wrong if the rate limiter is not atomic? How do cached permissions stay fresh? What does the hash chain catch, and what can it not protect against?
+
+## Phase 2b: Any MCP server
+
+Added 14 Dec after checking what kinds of server the gateway can front. Nothing in the gateway names a server, but it only passes tools through, and some servers need more. In order:
+
+- [ ] Read every page of an upstream's tool list (today only the first; a server with many tools would lose the rest)
+- [ ] Credentials for upstreams: a server that needs its own API key or login can be added, with the secret stored safely (design decision first)
+- [ ] Resources and prompts passed through, with permissions, like tools
+- [ ] Questions from a server in the middle of a call (elicitation, the 2026-07-28 "input required" result) passed to the agent and back
+- [ ] Known limit, documented: upstreams must speak Streamable HTTP; a stdio-only server runs behind an adapter, as Filesystem does with Supergateway
 
 ## Phase 3: Testing and CI
 

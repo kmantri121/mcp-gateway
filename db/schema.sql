@@ -156,6 +156,26 @@ ALTER TABLE public.events ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
 
 
 --
+-- Name: idempotency_keys; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.idempotency_keys (
+    agent_id bigint NOT NULL,
+    key text NOT NULL,
+    request_hash bytea NOT NULL,
+    call_id uuid NOT NULL,
+    status text DEFAULT 'running'::text NOT NULL,
+    result jsonb,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    finished_at timestamp with time zone,
+    CONSTRAINT idempotency_keys_check CHECK (((status = 'done'::text) = (result IS NOT NULL))),
+    CONSTRAINT idempotency_keys_key_check CHECK (((length(key) >= 1) AND (length(key) <= 255))),
+    CONSTRAINT idempotency_keys_request_hash_check CHECK ((length(request_hash) = 32)),
+    CONSTRAINT idempotency_keys_status_check CHECK ((status = ANY (ARRAY['running'::text, 'done'::text, 'unknown'::text])))
+);
+
+
+--
 -- Name: policies; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -302,6 +322,14 @@ ALTER TABLE ONLY public.events
 
 
 --
+-- Name: idempotency_keys idempotency_keys_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.idempotency_keys
+    ADD CONSTRAINT idempotency_keys_pkey PRIMARY KEY (agent_id, key);
+
+
+--
 -- Name: policies policies_agent_id_upstream_id_tool_name_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -407,6 +435,13 @@ CREATE INDEX events_subject ON public.events USING btree (subject_type, subject_
 
 
 --
+-- Name: idempotency_keys_created_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idempotency_keys_created_at ON public.idempotency_keys USING btree (created_at);
+
+
+--
 -- Name: api_keys api_keys_agent_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -436,6 +471,14 @@ ALTER TABLE ONLY public.audit_log
 
 ALTER TABLE ONLY public.audit_log
     ADD CONSTRAINT audit_log_upstream_id_fkey FOREIGN KEY (upstream_id) REFERENCES public.upstreams(id);
+
+
+--
+-- Name: idempotency_keys idempotency_keys_agent_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.idempotency_keys
+    ADD CONSTRAINT idempotency_keys_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES public.agents(id);
 
 
 --
@@ -490,4 +533,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261023000006'),
     ('20261027000001'),
     ('20261213000001'),
-    ('20261213000002');
+    ('20261213000002'),
+    ('20261214000001');
