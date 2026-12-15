@@ -30,7 +30,7 @@ Phases run in order; each item gets its date when it's done.
 | 1. Gateway core | Two upstreams in Docker, the gateway routing between them, the database schema | Done 23 Oct |
 | 2. Access control | Settings in PostgreSQL, API keys, permissions, rate limits, audit log, idempotency keys | Done 14 Dec |
 | 2b. Any MCP server | Every page of tools and credentials for upstreams; resources, prompts, and questions mid-call after Phase 4 | Must-haves done 15 Dec |
-| 3. Testing and CI | Unit, integration, and concurrency tests; GitHub Actions | In progress: CI written, waiting for its first green run |
+| 3. Testing and CI | Unit, integration, and concurrency tests; GitHub Actions | Done 15 Dec |
 | 4. Deploy and measure | EC2 with HTTPS, a k6 load test, the final README | Not started |
 | Later | Kafka audit service, Kubernetes, OAuth | Not started |
 
@@ -92,9 +92,9 @@ Added 14 Dec after checking what kinds of server the gateway can front. Nothing 
   - [x] Done early as a regression suite (23 Oct): 55 fast tests and 19 full-system tests against a throwaway copy of the stack; found and fixed a reused-id bug and a gap in noticing dead upstreams
 - [x] A concurrency test that fires many simultaneous calls at an agent with a small limit and checks that exactly the allowed number succeed
   - [x] Done with rate limits (13 Dec): 25 calls at once on a limit of 10, exactly 10 through, against real Redis
-- [ ] GitHub Actions: run all tests on every pull request; on merge to main, build the image for `linux/amd64` and `linux/arm64` with `docker buildx` and push it to GitHub Container Registry
+- [x] GitHub Actions: run all tests on every pull request; on merge to main, build the image for `linux/amd64` and `linux/arm64` with `docker buildx` and push it to GitHub Container Registry
   - [x] Written (15 Dec): `.github/workflows/ci.yml`, fast tests, then system tests, then the image on main; no stored secrets
-  - [ ] First green run on GitHub
+  - [x] First run all green on GitHub (15 Dec)
 
 Design questions: Why test the limiter under real concurrency instead of in sequence? What runs on a pull request versus on main? How is a bad image rolled back?
 

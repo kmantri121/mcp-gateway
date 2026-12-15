@@ -79,7 +79,7 @@ Your Mac
 - Every call is written to `audit_log`, secrets blanked, in one hash chain; `admin verify-audit` checks it. A write is sent only after its "started" row is saved.
 - Idempotency keys: an agent may send `idempotency-key` in a write's `_meta`; a retry with it is never sent twice, for any upstream.
 - Upstreams that need a token: the row names an `UPSTREAM_` variable; the token stays in `upstream-secrets.env`, never in the database.
-- Phase 2 is done, and Phase 2b's must-haves (all tool pages, upstream credentials). Next: CI, then the deploy; resources, prompts, and questions mid-call after that.
+- Phase 2 is done, and Phase 2b's must-haves (all tool pages, upstream credentials). CI runs every test on every push (green since 15 Dec). Next: the deploy; resources, prompts, and questions mid-call after that.
 
 ---
 
