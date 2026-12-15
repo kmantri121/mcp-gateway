@@ -13,7 +13,7 @@ Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstrea
 | Filesystem MCP server (`servers/filesystem`) | Running in Docker behind Supergateway, limited to an `exports` volume, reachable only through the gateway |
 | PostgreSQL (`db/`) | Running in Docker; the gateway reads its upstream list from it and records upstreams going down and up |
 | Redis | Running in Docker, memory only; holds the rate-limit buckets |
-| Tests (`tests/`) | 170 fast tests and 45 full-system tests, all passing |
+| Tests (`tests/`) | 174 fast tests and 45 full-system tests, all passing |
 
 ## Requirements
 
@@ -97,7 +97,7 @@ docker compose run --rm admin verify-audit
 
 ### What kinds of MCP server work
 
-Any MCP server reachable over Streamable HTTP, added as a row in `upstreams`; nothing in the gateway is specific to notes or files. Known limits, being worked on in order (see PLAN.md, Phase 2b): only the first page of a server's tool list is read; a server that needs its own credentials can't be added yet; only tools pass through, not resources or prompts; a server's questions in the middle of a call don't reach the agent. A server that only speaks stdio needs an adapter in front, as Filesystem has.
+Any MCP server reachable over Streamable HTTP, added as a row in `upstreams`; nothing in the gateway is specific to notes or files. The gateway reads every page of a server's tool list (up to 100 pages; a server whose pages never end, or that repeats a cursor, is marked down). Known limits, being worked on in order (see PLAN.md, Phase 2b): a server that needs its own credentials can't be added yet; only tools pass through, not resources or prompts; a server's questions in the middle of a call don't reach the agent. A server that only speaks stdio needs an adapter in front, as Filesystem has.
 
 ### Idempotency keys
 

@@ -72,13 +72,13 @@ Your Mac
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
 - All five containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB; Redis 64 MB).
 - The gateway checks both upstreams every 10 seconds by asking for their tool list (a ping until 6 Dec; see section 13).
-- Regression tests: `uv run pytest` (170 fast tests, a few seconds) and `uv run pytest -m system` (45 full-system tests, about 9 minutes, on a throwaway copy of the stack).
+- Regression tests: `uv run pytest` (174 fast tests, a few seconds) and `uv run pytest -m system` (45 full-system tests, about 9 minutes, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
 - PostgreSQL uses about 23 MB of its 384 MB cap; Redis about 27 MB of its 64 MB.
 - Every request needs an API key (`Authorization: Bearer gw_...`); keys are made with `docker compose run --rm admin`.
 - Every call is written to `audit_log`, secrets blanked, in one hash chain; `admin verify-audit` checks it. A write is sent only after its "started" row is saved.
 - Idempotency keys: an agent may send `idempotency-key` in a write's `_meta`; a retry with it is never sent twice, for any upstream.
-- Phase 2 is done. Next: Phase 2b, any MCP server (all tool pages, upstream credentials, resources and prompts, questions mid-call).
+- Phase 2 is done. Next: Phase 2b, any MCP server (all tool pages done; next upstream credentials, resources and prompts, questions mid-call).
 
 ---
 

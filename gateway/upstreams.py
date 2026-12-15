@@ -31,6 +31,26 @@ HEALTH_CHECK_SECONDS = 10
 CHECK_TIMEOUT_SECONDS = 5
 RECONNECT_WAIT_SECONDS = 5
 BACKOFF_MAX_SECONDS = 30
+# A server whose cursors never end would keep the gateway paging forever.
+MAX_TOOL_PAGES = 100
+
+
+async def list_all_tools(client: Client, cache_mode: str = "use") -> list[Tool]:
+    """Every tool the server has. tools/list is paged: a server with many tools sends the
+    first page plus a cursor, and the rest only when asked for with that cursor."""
+    tools: list[Tool] = []
+    cursor: str | None = None
+    seen: set[str] = set()
+    for _ in range(MAX_TOOL_PAGES):
+        page = await client.list_tools(cursor=cursor, cache_mode=cache_mode)
+        tools.extend(page.tools)
+        cursor = page.next_cursor
+        if cursor is None:
+            return tools
+        if cursor in seen:
+            raise RuntimeError(f"tools/list sent cursor {cursor!r} twice")
+        seen.add(cursor)
+    raise RuntimeError(f"tools/list still had more pages after {MAX_TOOL_PAGES}")
 
 
 @dataclass(frozen=True)
@@ -98,7 +118,7 @@ class Upstream:
                     # No list_roots_callback: the client never offers Roots, so no agent can
                     # change which folders an upstream may use.
                     async with Client(self.url) as client:
-                        tools = (await client.list_tools()).tools
+                        tools = await list_all_tools(client)
                         self.tools = {tool.name: tool for tool in tools}
                         self._lost = anyio.Event()
                         self.client = client
@@ -144,7 +164,7 @@ class Upstream:
             try:
                 with anyio.fail_after(CHECK_TIMEOUT_SECONDS):
                     # bypass: the SDK may cache tool lists, and a cached answer proves nothing.
-                    tools = (await client.list_tools(cache_mode="bypass")).tools
+                    tools = await list_all_tools(client, cache_mode="bypass")
             except Exception as exc:
                 log.warning("upstream %s: health check failed (%s)", self.name, _describe(exc))
                 return

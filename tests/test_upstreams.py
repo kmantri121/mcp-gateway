@@ -15,19 +15,26 @@ class FakeClient:
     """Stands in for an upstream connection. Each call uses the next behaviour:
     an exception to raise, "hang" to never answer, or nothing to succeed."""
 
-    def __init__(self, *behaviours, check_fails=False, tool_names=("search_notes",)):
+    def __init__(self, *behaviours, check_fails=False, tool_names=("search_notes",), page_size=None):
         self.behaviours = list(behaviours)
+        self.page_size = page_size  # None: the whole list in one page
         self.calls = []
         self.checks = 0
         self.check_fails = check_fails
         self.tool_names = list(tool_names)  # what the server lists right now
 
-    async def list_tools(self, cache_mode="use"):
+    async def list_tools(self, cursor=None, cache_mode="use"):
         assert cache_mode == "bypass"  # a cached list would prove nothing about the server
         self.checks += 1
         if self.check_fails:
             raise ConnectionError("no answer")
-        return ListToolsResult(tools=[tool(n) for n in self.tool_names])
+        size = self.page_size or len(self.tool_names) or 1
+        start = int(cursor or 0)
+        end = start + size
+        more = end < len(self.tool_names)
+        return ListToolsResult(
+            tools=[tool(n) for n in self.tool_names[start:end]], next_cursor=str(end) if more else None
+        )
 
     async def call_tool(self, name, arguments):
         self.calls.append(name)
@@ -179,6 +186,15 @@ async def test_the_health_check_picks_up_a_changed_tool_list(monkeypatch):
     assert sorted(upstream.tools) == ["add_note", "search_notes"]
 
 
+async def test_the_health_check_reads_every_page(monkeypatch):
+    monkeypatch.setattr(upstreams, "HEALTH_CHECK_SECONDS", 0.01)
+    client = FakeClient(tool_names=["a", "b", "c", "d", "e"], page_size=2)
+    upstream = connected_upstream(client)
+    with anyio.move_on_after(0.1):
+        await upstream._watch(client)
+    assert sorted(upstream.tools) == ["a", "b", "c", "d", "e"]
+
+
 async def test_a_check_on_a_replaced_connection_changes_nothing(monkeypatch):
     monkeypatch.setattr(upstreams, "HEALTH_CHECK_SECONDS", 0.01)
     old, new = FakeClient(tool_names=["stale"]), FakeClient()
@@ -282,3 +298,30 @@ async def test_state_changes_are_reported_once_each():
     upstream._report("up", None)
     upstream._report("down", "ping failed")
     assert seen == [("notes", "down"), ("notes", "up"), ("notes", "down")]
+
+
+# --- tool lists that come in pages -------------------------------------------------------
+
+
+async def test_every_page_of_the_tool_list_is_read():
+    names = [f"tool_{i}" for i in range(7)]
+    client = FakeClient(tool_names=names, page_size=3)
+    tools = await upstreams.list_all_tools(client, cache_mode="bypass")
+    assert [t.name for t in tools] == names
+    assert client.checks == 3  # pages of 3, 3, and 1
+
+
+async def test_a_cursor_sent_twice_is_refused():
+    class Looping(FakeClient):
+        async def list_tools(self, cursor=None, cache_mode="use"):
+            return ListToolsResult(tools=[tool("a")], next_cursor="same")
+
+    with pytest.raises(RuntimeError, match="twice"):
+        await upstreams.list_all_tools(Looping(), cache_mode="bypass")
+
+
+async def test_endless_pages_are_refused(monkeypatch):
+    monkeypatch.setattr(upstreams, "MAX_TOOL_PAGES", 5)
+    client = FakeClient(tool_names=[f"t{i}" for i in range(50)], page_size=1)
+    with pytest.raises(RuntimeError, match="after 5"):
+        await upstreams.list_all_tools(client, cache_mode="bypass")

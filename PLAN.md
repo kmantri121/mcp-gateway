@@ -77,7 +77,7 @@ Design questions: What goes wrong if the rate limiter is not atomic? How do cach
 
 Added 14 Dec after checking what kinds of server the gateway can front. Nothing in the gateway names a server, but it only passes tools through, and some servers need more. In order:
 
-- [ ] Read every page of an upstream's tool list (today only the first; a server with many tools would lose the rest)
+- [x] Read every page of an upstream's tool list (a server with many tools lost all but the first page)
 - [ ] Credentials for upstreams: a server that needs its own API key or login can be added, with the secret stored safely (design decision first)
 - [ ] Resources and prompts passed through, with permissions, like tools
 - [ ] Questions from a server in the middle of a call (elicitation, the 2026-07-28 "input required" result) passed to the agent and back
