@@ -79,7 +79,7 @@ Your Mac
 - Every call is written to `audit_log`, secrets blanked, in one hash chain; `admin verify-audit` checks it. A write is sent only after its "started" row is saved.
 - Idempotency keys: an agent may send `idempotency-key` in a write's `_meta`; a retry with it is never sent twice, for any upstream.
 - Upstreams that need a token: the row names an `UPSTREAM_` variable; the token stays in `upstream-secrets.env`, never in the database.
-- Phase 2 is done. Next in Phase 2b: resources and prompts, then questions mid-call (all tool pages and upstream credentials done).
+- Phase 2 is done, and Phase 2b's must-haves (all tool pages, upstream credentials). Next: CI, then the deploy; resources, prompts, and questions mid-call after that.
 
 ---
 
@@ -781,11 +781,24 @@ Standard choices, approved together:
 - **Nothing an agent sends is forwarded upstream.** ContextForge's CVE-2026-110279 came from forwarding an agent's header in place of the stored token.
 - **Expiry:** each server says when its token is wrong (401), so there are no per-server timeout settings.
 
+### Order: CI and the deploy before the rest of Phase 2b (15 Dec)
+- **Resources, prompts, and questions mid-call move to after Phase 4.** Tool pages and credentials were must-haves (one a bug, and no real server like GitHub's works without a token); agents mostly use tools.
+- **Why:** green tests on every push and a live URL with measured latency are what a reviewer checks first, and the plan never cuts CI.
+
+### CI: the defaults (15 Dec)
+- **Runs on every push to main and every pull request,** fast tests first, then the system tests; free and unlimited on a public repo, and it runs on GitHub's machines, so it never slows work on the Mac.
+- **On main, after both pass, the gateway image is built for amd64 and arm64 and pushed to GitHub Container Registry,** tagged `latest` and with the commit, so a bad image is rolled back by deploying the previous commit's tag.
+- **No stored secrets:** the system tests make random passwords; publishing uses the per-run `GITHUB_TOKEN`, which expires when the job ends.
+- **Read-only by default;** only the publish job may write packages. `pull_request`, never `pull_request_target`, so a fork's pull request gets a read-only token and no secrets.
+- **Every action pinned to a commit,** not a tag: a hijacked tag can't change what runs (the tj-actions attack of March 2025 worked by moving tags).
+- **Interview line:** "CI holds no secrets: tests make their own passwords, the registry login is a token that dies with the job, and every action is pinned by commit."
+
 ---
 
 ## 14. Still to decide
 
 Each will be added here once decided.
 
-- Resources and prompts: how they're named and permitted (Phase 2b).
+- Resources and prompts: how they're named and permitted (after Phase 4).
+- Deploy credentials: how CI or a person reaches EC2 (Phase 4).
 

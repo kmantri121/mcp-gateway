@@ -29,8 +29,8 @@ Phases run in order; each item gets its date when it's done.
 | --- | --- | --- |
 | 1. Gateway core | Two upstreams in Docker, the gateway routing between them, the database schema | Done 23 Oct |
 | 2. Access control | Settings in PostgreSQL, API keys, permissions, rate limits, audit log, idempotency keys | Done 14 Dec |
-| 2b. Any MCP server | Every page of tools, credentials for upstreams, then resources, prompts, and questions mid-call | In progress: tool pages and credentials done |
-| 3. Testing and CI | Unit, integration, and concurrency tests; GitHub Actions | Partly done early |
+| 2b. Any MCP server | Every page of tools and credentials for upstreams; resources, prompts, and questions mid-call after Phase 4 | Must-haves done 15 Dec |
+| 3. Testing and CI | Unit, integration, and concurrency tests; GitHub Actions | In progress: CI written, waiting for its first green run |
 | 4. Deploy and measure | EC2 with HTTPS, a k6 load test, the final README | Not started |
 | Later | Kafka audit service, Kubernetes, OAuth | Not started |
 
@@ -79,8 +79,9 @@ Added 14 Dec after checking what kinds of server the gateway can front. Nothing 
 
 - [x] Read every page of an upstream's tool list (a server with many tools lost all but the first page)
 - [x] Credentials for upstreams: the row names an `UPSTREAM_` variable, the token lives in `upstream-secrets.env`, sent as a header (15 Dec)
-- [ ] Resources and prompts passed through, with permissions, like tools
-- [ ] Questions from a server in the middle of a call (elicitation, the 2026-07-28 "input required" result) passed to the agent and back
+- [ ] After Phase 4 (moved 15 Dec: agents mostly use tools, and CI and the deploy matter more to a reviewer):
+  - [ ] Resources and prompts passed through, with permissions, like tools
+  - [ ] Questions from a server in the middle of a call (elicitation, the 2026-07-28 "input required" result) passed to the agent and back
 - [ ] Known limit, documented: upstreams must speak Streamable HTTP; a stdio-only server runs behind an adapter, as Filesystem does with Supergateway
 
 ## Phase 3: Testing and CI
@@ -92,6 +93,8 @@ Added 14 Dec after checking what kinds of server the gateway can front. Nothing 
 - [x] A concurrency test that fires many simultaneous calls at an agent with a small limit and checks that exactly the allowed number succeed
   - [x] Done with rate limits (13 Dec): 25 calls at once on a limit of 10, exactly 10 through, against real Redis
 - [ ] GitHub Actions: run all tests on every pull request; on merge to main, build the image for `linux/amd64` and `linux/arm64` with `docker buildx` and push it to GitHub Container Registry
+  - [x] Written (15 Dec): `.github/workflows/ci.yml`, fast tests, then system tests, then the image on main; no stored secrets
+  - [ ] First green run on GitHub
 
 Design questions: Why test the limiter under real concurrency instead of in sequence? What runs on a pull request versus on main? How is a bad image rolled back?
 

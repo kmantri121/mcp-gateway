@@ -1,0 +1,88 @@
+# Runs every test on each push to main and each pull request. After both pass on main,
+# publishes the gateway image to GitHub Container Registry for the deployed server to pull.
+#
+# Credentials: none are stored. The system tests make random passwords on every run, and
+# publishing uses the GITHUB_TOKEN GitHub creates for each run, which expires when the job
+# ends. pull_request (never pull_request_target) gives a fork's pull request a read-only
+# token and no secrets. Every action is pinned to a commit, so a moved tag can't change
+# what runs here.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Read-only unless a job asks for more.
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast:
+    name: Fast tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # the token isn't left on disk for later steps
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.23" # the same uv the Dockerfiles use
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run pytest
+
+  system:
+    name: Full-system tests
+    needs: fast # no point starting Docker if the fast tests already fail
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.23"
+          enable-cache: true
+      - run: uv sync --locked
+      - run: docker version && docker compose version
+      - run: uv run pytest -m system -v
+
+  publish:
+    name: Publish gateway image
+    needs: [fast, system]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # the only job that may write, and only on main
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # ARM too, for a Graviton EC2 instance or a Mac.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: gateway/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          # latest, plus the commit: a bad image is rolled back by deploying the previous commit's tag.
+          tags: |
+            ghcr.io/${{ github.repository }}/gateway:latest
+            ghcr.io/${{ github.repository }}/gateway:${{ github.sha }}

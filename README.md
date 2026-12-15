@@ -1,10 +1,12 @@
 # mcp-gateway
 
+[![CI](https://github.com/kmantri121/mcp-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/kmantri121/mcp-gateway/actions/workflows/ci.yml)
+
 A gateway that sits between AI agents and the MCP servers they use, so every tool call is authenticated, permission-checked, rate-limited, and logged. See [PLAN.md](PLAN.md) for the full plan and [DECISIONS.md](DECISIONS.md) for every design decision and why it was made.
 
 ## Status
 
-Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstream MCP servers, and a regression suite guards all of it. Phase 2 (access control) is done too: settings in PostgreSQL, API keys, per-agent permissions, rate limits in Redis, a tamper-evident audit log, and idempotency keys. Next: making it work with any MCP server (Phase 2b). See the timeline in [PLAN.md](PLAN.md).
+Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstream MCP servers, and a regression suite guards all of it. Phase 2 (access control) is done too: settings in PostgreSQL, API keys, per-agent permissions, rate limits in Redis, a tamper-evident audit log, and idempotency keys. Phase 2b made it work with servers that page their tool lists or need a token. Next: CI on GitHub Actions (Phase 3), then the deploy (Phase 4). See the timeline in [PLAN.md](PLAN.md).
 
 | Component | State |
 | --- | --- |
