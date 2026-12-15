@@ -13,7 +13,7 @@ Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstrea
 | Filesystem MCP server (`servers/filesystem`) | Running in Docker behind Supergateway, limited to an `exports` volume, reachable only through the gateway |
 | PostgreSQL (`db/`) | Running in Docker; the gateway reads its upstream list from it and records upstreams going down and up |
 | Redis | Running in Docker, memory only; holds the rate-limit buckets |
-| Tests (`tests/`) | 174 fast tests and 45 full-system tests, all passing |
+| Tests (`tests/`) | 192 fast tests and 48 full-system tests, all passing |
 
 ## Requirements
 
@@ -97,7 +97,24 @@ docker compose run --rm admin verify-audit
 
 ### What kinds of MCP server work
 
-Any MCP server reachable over Streamable HTTP, added as a row in `upstreams`; nothing in the gateway is specific to notes or files. The gateway reads every page of a server's tool list (up to 100 pages; a server whose pages never end, or that repeats a cursor, is marked down). Known limits, being worked on in order (see PLAN.md, Phase 2b): a server that needs its own credentials can't be added yet; only tools pass through, not resources or prompts; a server's questions in the middle of a call don't reach the agent. A server that only speaks stdio needs an adapter in front, as Filesystem has.
+Any MCP server reachable over Streamable HTTP, added as a row in `upstreams`; nothing in the gateway is specific to notes or files. The gateway reads every page of a server's tool list (up to 100 pages; a server whose pages never end, or that repeats a cursor, is marked down). A server that needs its own token works too (see Upstream credentials below). Known limits, being worked on in order (see PLAN.md, Phase 2b): only tools pass through, not resources or prompts; a server's questions in the middle of a call don't reach the agent. A server that only speaks stdio needs an adapter in front, as Filesystem has.
+
+### Upstream credentials
+
+For a server that needs its own token (GitHub's, an API key), put the token in `upstream-secrets.env` (git-ignored; copy `upstream-secrets.env.example`), restart the gateway, and name the variable in the server's row:
+
+```bash
+echo 'UPSTREAM_GITHUB_TOKEN=ghp_...' >> upstream-secrets.env
+docker compose up -d gateway
+# then, as migrator:
+UPDATE upstreams SET auth_env = 'UPSTREAM_GITHUB_TOKEN' WHERE name = 'github';
+```
+
+- The database holds only the variable's name, never the token, so a dump or a leaked database login doesn't expose it.
+- The token goes as `Authorization: Bearer <token>`, or as is in another header if `auth_header` is set (`X-API-Key`).
+- Names must start with `UPSTREAM_`, so a row can't make the gateway send its own `PGPASSWORD` to a server. Headers the MCP connection needs (`Host`, `Mcp-Session-Id`, ...) are refused.
+- Only the gateway container reads that file, not the other passwords in `.env`. Headers an agent sends are never forwarded upstream.
+- A missing token, or a server answering 401 or 403, marks only that upstream down, with a reason that says which (`credential rejected (HTTP 401)`). A new token needs a gateway restart.
 
 ### Idempotency keys
 
@@ -185,7 +202,7 @@ docker compose exec postgres psql -U migrator -d gateway
 | --- | --- |
 | `agents` | The agents allowed to use the gateway. Disabled by stamping a date, never deleted |
 | `api_keys` | A SHA-256 hash of each agent's keys, never the key itself. Several per agent, for rotation |
-| `upstreams` | The MCP servers behind the gateway; the name is the tool prefix. The gateway rereads it every 30 seconds |
+| `upstreams` | The MCP servers behind the gateway; the name is the tool prefix. The gateway rereads it every 30 seconds. `auth_env` names a server's token variable, never the token |
 | `policies` | Allow or deny per agent, upstream, and tool (blank tool: all of them). Deny beats allow |
 | `audit_log` | One row per agent call, including denials and failures, with secrets blanked. Large arguments are stored as size plus hash. Each row stores the previous row's hash, so `admin verify-audit` finds any edit. A write also gets a "started" row before it's sent |
 | `events` | Every change, by a person or detected by the gateway (for example an upstream going down) |
@@ -206,7 +223,7 @@ uv run pytest -m system  # full-system tests: about 9 minutes
 ```
 
 - **Fast tests** (`tests/test_*.py`) check each piece on its own: the notes server (run in-process with a temporary file), tool naming, routing, the retry, timeout, and health-check rules, adding and removing upstreams while running (with a fake upstream connection), the database layer's copy, queue, and fail-closed limits (with a fake connection pool), the API-key check and key format, the permission rules and how the gateway applies them, which rate limit applies and how the admin command reads it, the audit log's redaction, hash chain, and "started" rows, and idempotency keys.
-- **Full-system tests** (`tests/system/`) start a throwaway copy of the whole stack (Compose project `mcp-gateway-test`, gateway on port 18000, fresh volumes and random passwords), check that healthy upstreams keep their connections, replay real failures (restarts, a stopped server, a frozen server, 50 concurrent calls, escape attempts, database permission attacks, disabling an upstream with SQL, stopping the database, requests without a key, revoking a key, disabling an agent, permission rules changing while agents are connected, the admin command, the database refusing a duplicate rate limit, every call reaching the audit log, `verify-audit` catching an edited and a deleted row, killing the gateway mid-write, and retried and simultaneous writes with one idempotency key), then delete it, even if a test fails. The everyday stack and its data are never touched.
+- **Full-system tests** (`tests/system/`) start a throwaway copy of the whole stack (Compose project `mcp-gateway-test`, gateway on port 18000, fresh volumes and random passwords), check that healthy upstreams keep their connections, replay real failures (restarts, a stopped server, a frozen server, 50 concurrent calls, escape attempts, database permission attacks, disabling an upstream with SQL, stopping the database, requests without a key, revoking a key, disabling an agent, permission rules changing while agents are connected, the admin command, the database refusing a duplicate rate limit, every call reaching the audit log, `verify-audit` catching an edited and a deleted row, killing the gateway mid-write, retried and simultaneous writes with one idempotency key, and an upstream that needs a token: missing, wrong, then right, never written to a log), then delete it, even if a test fails. The everyday stack and its data are never touched.
 - pytest is a development-only dependency; the Docker images don't include it.
 
 ## Container hardening
@@ -234,6 +251,7 @@ db/migrations/                       Numbered SQL migrations, one per table, run
 db/schema.sql                        The full current schema, written by dbmate after each run
 db/init/01-gateway-login.sh          Creates the gateway's database login on first start
 .env.example                         Template for .env (the database and Redis passwords)
+upstream-secrets.env.example         Template for upstream tokens (only the gateway reads it)
 tests/                               Fast tests; tests/system/ has the full-system tests
 pyproject.toml, uv.lock              One locked set of Python dependencies for the whole repo
 PLAN.md                              The plan: phases, timeline, and progress

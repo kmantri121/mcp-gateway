@@ -72,13 +72,14 @@ Your Mac
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
 - All five containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB; Redis 64 MB).
 - The gateway checks both upstreams every 10 seconds by asking for their tool list (a ping until 6 Dec; see section 13).
-- Regression tests: `uv run pytest` (174 fast tests, a few seconds) and `uv run pytest -m system` (45 full-system tests, about 9 minutes, on a throwaway copy of the stack).
+- Regression tests: `uv run pytest` (192 fast tests, a few seconds) and `uv run pytest -m system` (48 full-system tests, about 11 minutes, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
 - PostgreSQL uses about 23 MB of its 384 MB cap; Redis about 27 MB of its 64 MB.
 - Every request needs an API key (`Authorization: Bearer gw_...`); keys are made with `docker compose run --rm admin`.
 - Every call is written to `audit_log`, secrets blanked, in one hash chain; `admin verify-audit` checks it. A write is sent only after its "started" row is saved.
 - Idempotency keys: an agent may send `idempotency-key` in a write's `_meta`; a retry with it is never sent twice, for any upstream.
-- Phase 2 is done. Next: Phase 2b, any MCP server (all tool pages done; next upstream credentials, resources and prompts, questions mid-call).
+- Upstreams that need a token: the row names an `UPSTREAM_` variable; the token stays in `upstream-secrets.env`, never in the database.
+- Phase 2 is done. Next in Phase 2b: resources and prompts, then questions mid-call (all tool pages and upstream credentials done).
 
 ---
 
@@ -469,7 +470,7 @@ Decided one question at a time and built 23 Oct 2026. The gateway started using 
 |---|---|---|
 | `agents` | AI agents allowed to use the gateway | Disabled by stamping a date, never deleted; has an owner |
 | `api_keys` | The agents' keys | Only a SHA-256 hash; first characters kept to tell keys apart; several per agent for rotation |
-| `upstreams` | The MCP servers | Name is the tool prefix; the gateway rereads it every 30 seconds (since 27 Oct) |
+| `upstreams` | The MCP servers | Name is the tool prefix; the gateway rereads it every 30 seconds (since 27 Oct); `auth_env` names a token variable (15 Dec) |
 | `policies` | Allow/deny per agent, server, and tool (blank: all tools) | Deny beats allow; no rule means safe defaults: read yes, write and delete no |
 | `rate_limits` | Calls per minute for one agent, overall or on one tool (added 13 Dec) | Only overrides; no row means the defaults. Upstream and tool both set or both blank |
 | `audit_log` | Every agent request, including denials and failures | Append-only; secrets blanked; large arguments stored as size plus hash; each row hashes the one before (since 13 Dec) |
@@ -765,11 +766,26 @@ Standard choices, approved together:
 - **Only calls to tools that aren't read-only use keys.** Reads are always safe to repeat.
 - **The same key with different arguments is refused:** that's a mistake, not a retry.
 
+### Upstream credentials: where tokens live (15 Dec)
+- **The row names an environment variable; the token is in `upstream-secrets.env`.** The gateway reads it and sends it as a header.
+- **Why:** the database never holds a token, so a dump or a leaked database login exposes none, and there's no encryption key to manage. The same idea as agentgateway (`$VAR` or a Kubernetes Secret) and Docker MCP Gateway (the OS keychain).
+- **Options considered:** tokens encrypted in PostgreSQL, as IBM ContextForge does (no restart to change one, but an encryption key to guard and rotate, which ContextForge needs a stopped gateway and a script for); each user's own OAuth login to the upstream, as Zuplo and Pomerium offer (each agent acts as its own user, but many tokens to store and refresh: later, if needed).
+- **Cost:** a new token needs a gateway restart.
+- **Interview line:** "The database stores a pointer, not the secret. A leaked dump gives you the name UPSTREAM_GITHUB_TOKEN, not the token."
+
+### Upstream credentials: the defaults (15 Dec)
+- **`Authorization: Bearer <token>` by default;** `auth_header` sends it as is in another header, for servers that want `X-API-Key`.
+- **Names must start with `UPSTREAM_`,** checked by the database and again by the gateway. Otherwise anyone who can edit the row could set `PGPASSWORD`, and the gateway would send its own password to that server. Headers the MCP connection needs (`Host`, `Mcp-Session-Id`) are refused too.
+- **A separate file, read only by the gateway container,** so it never sees the other passwords in `.env`.
+- **A missing token or a 401/403 marks only that upstream down,** with a reason naming which. The SDK reports a 401 only as "error response", so the gateway watches the HTTP status itself.
+- **Nothing an agent sends is forwarded upstream.** ContextForge's CVE-2026-110279 came from forwarding an agent's header in place of the stored token.
+- **Expiry:** each server says when its token is wrong (401), so there are no per-server timeout settings.
+
 ---
 
 ## 14. Still to decide
 
-Phase 2, access control. Each will be added here once decided.
+Each will be added here once decided.
 
-- Credentials for upstreams: where the secrets are stored and how they reach the upstream (Phase 2b).
+- Resources and prompts: how they're named and permitted (Phase 2b).
 

@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -28,8 +29,15 @@ ROOT = Path(__file__).resolve().parents[2]
 PROJECT = "mcp-gateway-test"
 PORT = 18000
 URL = f"http://127.0.0.1:{PORT}/mcp"
+# A second notes server that needs a token (tests/system/compose.locked.yaml), and the
+# gateway's secrets file with the right token and a wrong one.
+LOCKED_TOKEN = secrets.token_urlsafe(24)
+SECRETS_FILE = Path(tempfile.mkdtemp()) / "upstream-secrets.env"
 ENV = {
     **os.environ,
+    "COMPOSE_FILE": os.pathsep.join([str(ROOT / "compose.yaml"), str(ROOT / "tests/system/compose.locked.yaml")]),
+    "LOCKED_NOTES_TOKEN": LOCKED_TOKEN,
+    "UPSTREAM_SECRETS_FILE": str(SECRETS_FILE),
     "GATEWAY_PORT": str(PORT),
     "MIGRATOR_DB_PASSWORD": secrets.token_urlsafe(24),
     "GATEWAY_DB_PASSWORD": secrets.token_urlsafe(24),
@@ -139,6 +147,7 @@ def container_healthy(service):
 @pytest.fixture(scope="module", autouse=True)
 def stack():
     compose("down", "-v", "--remove-orphans", check=False)  # leftovers from an aborted run
+    SECRETS_FILE.write_text(f"UPSTREAM_LOCKED_TOKEN={LOCKED_TOKEN}\nUPSTREAM_WRONG_TOKEN=not-the-token\n")
     try:
         compose("up", "-d", "--build")
         compose("build", "admin")  # not started by `up` (it's in the tools profile), so built here
@@ -159,6 +168,7 @@ def stack():
         yield
     finally:
         compose("down", "-v", "--remove-orphans", check=False)
+        SECRETS_FILE.unlink(missing_ok=True)
 
 
 def text(result):
@@ -186,7 +196,8 @@ def test_only_the_gateway_has_a_published_port():
         service = json.loads(line)
         if service["Service"] != "migrate":  # one-off job, not a long-running service
             published[service["Service"]] = any(p.get("PublishedPort") for p in service.get("Publishers") or [])
-    assert published == {"gateway": True, "notes": False, "filesystem": False, "postgres": False, "redis": False}
+    assert published == {"gateway": True, "notes": False, "filesystem": False, "postgres": False, "redis": False,
+                         "locked": False}  # the test-only server that needs a token
 
 
 # --- API keys -----------------------------------------------------------------------------
@@ -722,6 +733,53 @@ async def test_a_database_outage_does_not_stop_agents_and_loses_no_events():
     wait_for(lambda: int(sql(count).stdout) > before, "the queued event to be written", timeout=60)
 
 
+# --- upstreams that need a token -------------------------------------------------------------
+
+
+def last_reason(upstream):
+    return sql(f"select reason from events where subject_name = '{upstream}' and action = 'upstream_down'"
+               " order by id desc limit 1").stdout.strip()
+
+
+async def test_an_upstream_that_needs_a_token():
+    # 1. Its variable isn't in the secrets file: down, and the reason names the variable.
+    added = sql("insert into upstreams (name, url, auth_env)"
+                " values ('locked', 'http://locked:8001/mcp', 'UPSTREAM_MISSING_TOKEN')")
+    assert added.returncode == 0, added.stderr
+    try:
+        wait_for(lambda: "UPSTREAM_MISSING_TOKEN is not set" in last_reason("locked"),
+                 "the missing variable to be reported", timeout=45)
+        assert health()["locked"] == "down"
+
+        # 2. A wrong token: the server answers 401, and the reason says so. The other upstreams
+        # keep working.
+        sql("update upstreams set auth_env = 'UPSTREAM_WRONG_TOKEN' where name = 'locked'")
+        wait_for(lambda: last_reason("locked") == "credential rejected (HTTP 401)",
+                 "the rejected token to be reported", timeout=45)
+        assert health() == {"notes": "up", "fs": "up", "locked": "down"}
+
+        # 3. The right token: connected, its tools listed, and a call works.
+        sql("update upstreams set auth_env = 'UPSTREAM_LOCKED_TOKEN' where name = 'locked'")
+        wait_for(lambda: health().get("locked") == "up", "the right token to connect", timeout=45)
+        assert admin("allow", "test-runner", "locked").returncode == 0
+        await wait_for_tools(KEY, lambda names: "locked__add_note" in names, "the locked tools to appear")
+        async with gateway() as gw:
+            result = await gw.call_tool("locked__add_note", {"text": "behind a token"})
+            assert not result.is_error and "behind a token" in text(result)
+
+        # 4. The token is never written down: not in the gateway's logs, the audit log, or events.
+        assert LOCKED_TOKEN not in compose("logs", "gateway").stdout
+        def dumped():
+            return sql("select (select string_agg(a::text, ' ') from audit_log a)"
+                       " || ' ' || (select string_agg(e::text, ' ') from events e)").stdout
+
+        wait_for(lambda: "behind a token" in dumped(), "the call to reach the audit log")
+        assert LOCKED_TOKEN not in dumped()
+    finally:
+        sql("update upstreams set disabled_at = now() where name = 'locked'")
+    wait_for(lambda: "locked" not in health(), "the locked upstream to be removed", timeout=45)
+
+
 def test_the_gateway_starts_with_an_upstream_down():
     compose("stop", "filesystem")
     try:
@@ -779,6 +837,10 @@ def test_the_gateway_login_can_read_and_append_but_never_change_the_logs():
         "insert into upstreams (name, url) values ('Notes', 'http://x/mcp')",
         "insert into upstreams (name, url) values ('my-server', 'http://x/mcp')",
         "insert into upstreams (name, url) values ('ftp', 'ftp://x')",
+        # A row may name only an UPSTREAM_ variable, never the gateway's own passwords, and
+        # never a header the MCP connection needs.
+        "insert into upstreams (name, url, auth_env) values ('leak', 'http://x/mcp', 'PGPASSWORD')",
+        "insert into upstreams (name, url, auth_env, auth_header) values ('leak', 'http://x/mcp', 'UPSTREAM_X', 'Host')",
         "insert into audit_log (tool_name, decision, result) values ('x', 'denied', 'ok')",
         # Every full audit row is in the hash chain; a "started" row names its call.
         "insert into audit_log (tool_name, decision, result) values ('x', 'allowed', 'ok')",

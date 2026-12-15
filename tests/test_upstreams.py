@@ -325,3 +325,65 @@ async def test_endless_pages_are_refused(monkeypatch):
     client = FakeClient(tool_names=[f"t{i}" for i in range(50)], page_size=1)
     with pytest.raises(RuntimeError, match="after 5"):
         await upstreams.list_all_tools(client, cache_mode="bypass")
+
+
+# --- credentials for upstreams --------------------------------------------------------------
+
+
+def config(auth_env="UPSTREAM_T", auth_header="Authorization"):
+    return UpstreamConfig("github", "http://github/mcp", auth_env, auth_header)
+
+
+def test_no_credential_means_no_extra_headers():
+    assert upstreams.auth_headers(UpstreamConfig("notes", "http://notes/mcp")) == {}
+
+
+def test_authorization_gets_a_bearer_token_and_other_headers_get_the_token_as_is(monkeypatch):
+    monkeypatch.setenv("UPSTREAM_T", "abc")
+    assert upstreams.auth_headers(config()) == {"Authorization": "Bearer abc"}
+    assert upstreams.auth_headers(config(auth_header="X-API-Key")) == {"X-API-Key": "abc"}
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_a_missing_or_empty_token_is_named_but_never_shown(monkeypatch, value):
+    monkeypatch.delenv("UPSTREAM_T", raising=False)
+    if value is not None:
+        monkeypatch.setenv("UPSTREAM_T", value)
+    with pytest.raises(upstreams.CredentialProblem, match="UPSTREAM_T is not set"):
+        upstreams.auth_headers(config())
+
+
+@pytest.mark.parametrize("name", ["PGPASSWORD", "REDIS_PASSWORD", "upstream_t", "UPSTREAM_", "UPSTREAM_A-B"])
+def test_only_upstream_variables_can_be_sent(monkeypatch, name):
+    monkeypatch.setenv(name, "the gateway's own password")
+    with pytest.raises(upstreams.CredentialProblem, match="must look like"):
+        upstreams.auth_headers(config(auth_env=name))
+
+
+@pytest.mark.parametrize("header", ["Host", "content-type", "Mcp-Session-Id", "Bad Header", "X:Y", ""])
+def test_headers_the_connection_needs_or_bad_names_are_refused(monkeypatch, header):
+    monkeypatch.setenv("UPSTREAM_T", "abc")
+    with pytest.raises(upstreams.CredentialProblem, match="not allowed"):
+        upstreams.auth_headers(config(auth_header=header))
+
+
+async def test_a_401_or_403_is_remembered_and_other_answers_are_not():
+    class Response:
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+    rejected = []
+    hook = upstreams._record_rejection(rejected)
+    for code in (200, 401, 404, 403, 500):
+        await hook(Response(code))
+    assert rejected == [401, 403]
+
+
+def test_changing_an_upstreams_credential_restarts_it():
+    gw = Upstreams([config(auth_env="UPSTREAM_OLD")])
+    old = gw._by_name["github"]
+    gw.apply([config(auth_env="UPSTREAM_OLD")])
+    assert gw._by_name["github"] is old  # unchanged: same connection
+    gw.apply([config(auth_env="UPSTREAM_NEW")])
+    assert gw._by_name["github"] is not old
+    assert old._stopped

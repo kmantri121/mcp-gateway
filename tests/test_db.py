@@ -21,7 +21,10 @@ class FakePool:
     """Stands in for asyncpg's pool. `down = True` makes every query fail like a lost database."""
 
     def __init__(self, upstreams=(("notes", "http://notes:8001/mcp"),)):
-        self.upstreams = [{"id": i, "name": n, "url": u} for i, (n, u) in enumerate(upstreams, 1)]
+        self.upstreams = [
+            {"id": i, "name": n, "url": u, "auth_env": None, "auth_header": "Authorization"}
+            for i, (n, u) in enumerate(upstreams, 1)
+        ]
         self.keys = []  # rows as the gateway's key query returns them
         self.rules = []  # rows as the gateway's rule query returns them
         self.limits = []  # rows as the gateway's rate-limit query returns them
@@ -137,7 +140,9 @@ async def test_an_outage_keeps_the_last_copy_and_a_recovery_applies_changes(monk
     assert applied == []
 
     pool.down = False
-    pool.upstreams.append({"id": 2, "name": "fs", "url": "http://filesystem:8001/mcp"})
+    pool.upstreams.append(
+        {"id": 2, "name": "fs", "url": "http://filesystem:8001/mcp", "auth_env": None, "auth_header": "Authorization"}
+    )
     with anyio.move_on_after(0.1):
         await d.refresh_forever(applied.append)
     assert d.up is True

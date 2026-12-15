@@ -1,0 +1,20 @@
+# Added to the throwaway test stack only: a notes server that refuses every request without
+# "Authorization: Bearer <LOCKED_NOTES_TOKEN>", standing in for an upstream that needs a
+# login, like GitHub's. No row in upstreams until a test adds one.
+services:
+  locked:
+    build:
+      context: .
+      dockerfile: servers/notes/Dockerfile
+    environment:
+      ALLOWED_HOSTS: "locked:*"
+      REQUIRED_TOKEN: ${LOCKED_NOTES_TOKEN:?set by the system tests}
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /data:uid=10001,gid=10001  # the image's app user saves notes here
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m

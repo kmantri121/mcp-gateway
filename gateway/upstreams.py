@@ -11,6 +11,7 @@ apply() starts new upstreams and stops removed or disabled ones, without a resta
 """
 
 import logging
+import os
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from dataclasses import dataclass
 import anyio
 import anyio.abc
 from mcp import Client
+from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 from mcp.shared.exceptions import MCPError
 from mcp.types import CONNECTION_CLOSED, INVALID_PARAMS, CallToolResult, Tool
 
@@ -59,6 +61,41 @@ class UpstreamConfig:
     # constraint keeps it to lowercase letters, digits, and single underscores.
     name: str
     url: str
+    # The NAME of the environment variable holding this upstream's token, or None if it needs
+    # none. The token itself is in upstream-secrets.env, never in the database.
+    auth_env: str | None = None
+    auth_header: str = "Authorization"
+
+
+# Same rules as the database's checks, checked again here so a row that slipped past them
+# still can't make the gateway send PGPASSWORD, or break its own MCP headers.
+_AUTH_ENV = re.compile(r"UPSTREAM_[A-Z0-9_]{1,100}")
+_AUTH_HEADER = re.compile(r"[A-Za-z0-9-]{1,64}")
+_RESERVED_HEADERS = {
+    "host", "content-type", "content-length", "accept", "connection",
+    "transfer-encoding", "mcp-session-id", "mcp-protocol-version", "last-event-id",
+}
+
+
+class CredentialProblem(Exception):
+    """The upstream's token can't be sent: its variable is missing, empty, or not allowed."""
+
+
+def auth_headers(config: UpstreamConfig) -> dict[str, str]:
+    """The headers the gateway sends this upstream: only its own token, from its own variable.
+    Nothing an agent sent is ever forwarded. The token is never logged or put in an error."""
+    if config.auth_env is None:
+        return {}
+    if not _AUTH_ENV.fullmatch(config.auth_env):
+        raise CredentialProblem(f"auth_env {config.auth_env!r} must look like UPSTREAM_NAME")
+    if not _AUTH_HEADER.fullmatch(config.auth_header) or config.auth_header.lower() in _RESERVED_HEADERS:
+        raise CredentialProblem(f"auth_header {config.auth_header!r} is not allowed")
+    token = os.environ.get(config.auth_env, "").strip()
+    if not token:
+        raise CredentialProblem(f"{config.auth_env} is not set in upstream-secrets.env")
+    if config.auth_header.lower() == "authorization":
+        return {"Authorization": f"Bearer {token}"}
+    return {config.auth_header: token}
 
 
 # Called with (upstream name, "up" or "down", reason) when an upstream changes state.
@@ -93,8 +130,17 @@ def _describe(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def _record_rejection(rejected: list[int]) -> Callable[[object], Awaitable[None]]:
+    async def hook(response) -> None:
+        if response.status_code in (401, 403):
+            rejected.append(response.status_code)
+
+    return hook
+
+
 class Upstream:
     def __init__(self, config: UpstreamConfig, on_change: OnChange | None = None):
+        self.config = config
         self.name = config.name
         self.url = config.url
         self.client: Client | None = None
@@ -114,22 +160,33 @@ class Upstream:
             delay = 0.0
             while True:
                 reason = "connection closed"
+                rejected: list[int] = []  # 401s and 403s seen on this connection
                 try:
-                    # No list_roots_callback: the client never offers Roots, so no agent can
-                    # change which folders an upstream may use.
-                    async with Client(self.url) as client:
-                        tools = await list_all_tools(client)
-                        self.tools = {tool.name: tool for tool in tools}
-                        self._lost = anyio.Event()
-                        self.client = client
-                        self._ready.set()
-                        log.info("upstream %s: connected, %d tools", self.name, len(tools))
-                        self._report("up", None)
-                        delay = 0.0
-                        await self._watch(client)
+                    # The token comes from the gateway's environment, so a new one needs a
+                    # gateway restart. The SDK follows a redirect only to the same origin, so
+                    # the token never goes to another host.
+                    headers = auth_headers(self.config)
+                    async with create_mcp_http_client(headers=headers) as http:
+                        # The SDK turns a 401 into a vague "error response", so look at the
+                        # status ourselves: an expired or wrong token then says so.
+                        http.event_hooks["response"].append(_record_rejection(rejected))
+                        # No list_roots_callback: the client never offers Roots, so no agent
+                        # can change which folders an upstream may use.
+                        async with Client(streamable_http_client(self.url, http_client=http)) as client:
+                            tools = await list_all_tools(client)
+                            self.tools = {tool.name: tool for tool in tools}
+                            self._lost = anyio.Event()
+                            self.client = client
+                            self._ready.set()
+                            log.info("upstream %s: connected, %d tools", self.name, len(tools))
+                            self._report("up", None)
+                            delay = 0.0
+                            reason = await self._watch(client)
                 except Exception as exc:  # includes the ExceptionGroup a dying connection raises
                     reason = _describe(exc)
-                    log.warning("upstream %s: down (%s)", self.name, reason)
+                if rejected:
+                    reason = f"credential rejected (HTTP {rejected[-1]})"
+                log.warning("upstream %s: down (%s)", self.name, reason)
                 self._mark_down()
                 self._report("down", reason)
                 await anyio.sleep(delay)
@@ -149,8 +206,9 @@ class Upstream:
             if self._on_change:
                 self._on_change(self.name, state, reason)
 
-    async def _watch(self, client: Client) -> None:
-        """Return when this connection should be replaced: a call dropped it, or a health check failed.
+    async def _watch(self, client: Client) -> str:
+        """Return, with the reason, when this connection should be replaced: a call dropped it,
+        or a health check failed.
 
         The check is tools/list, not ping: the 2026-07-28 protocol removed ping, and our
         upstreams speak different versions (notes 2026-07-28, filesystem 2025-11-25).
@@ -160,14 +218,13 @@ class Upstream:
         while True:
             with anyio.move_on_after(HEALTH_CHECK_SECONDS):
                 await self._lost.wait()
-                return
+                return "connection closed"
             try:
                 with anyio.fail_after(CHECK_TIMEOUT_SECONDS):
                     # bypass: the SDK may cache tool lists, and a cached answer proves nothing.
                     tools = await list_all_tools(client, cache_mode="bypass")
             except Exception as exc:
-                log.warning("upstream %s: health check failed (%s)", self.name, _describe(exc))
-                return
+                return f"health check failed ({_describe(exc)})"
             if self.client is client:  # still the current connection
                 latest = {tool.name: tool for tool in tools}
                 if latest != self.tools:
@@ -245,11 +302,12 @@ class Upstreams:
         """Match the running upstreams to the list from the database.
 
         New names are started, missing ones (removed or disabled) are stopped, and one
-        whose URL changed is restarted. Unchanged upstreams keep their connection.
+        whose URL or credential settings changed is restarted. Unchanged upstreams keep
+        their connection.
         """
         wanted = {config.name: config for config in configs}
         for name, upstream in list(self._by_name.items()):
-            if name not in wanted or wanted[name].url != upstream.url:
+            if name not in wanted or wanted[name] != upstream.config:
                 upstream.stop()
                 del self._by_name[name]
                 log.info("upstream %s: removed", name)

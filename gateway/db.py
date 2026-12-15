@@ -59,7 +59,9 @@ BACKOFF_MAX_SECONDS = 30
 FLUSH_SECONDS = 5
 SHUTDOWN_RETRY_SECONDS = 0.5
 
-_SELECT_UPSTREAMS = "SELECT id, name, url FROM upstreams WHERE disabled_at IS NULL ORDER BY id"
+_SELECT_UPSTREAMS = (
+    "SELECT id, name, url, auth_env, auth_header FROM upstreams WHERE disabled_at IS NULL ORDER BY id"
+)
 
 # Only keys that work right now: not revoked, and their agent not disabled.
 _SELECT_KEYS = """
@@ -233,7 +235,9 @@ class Database:
             key_rows = await conn.fetch(_SELECT_KEYS)
             rule_rows = await conn.fetch(_SELECT_RULES)
             limit_rows = await conn.fetch(_SELECT_LIMITS)
-        self.upstreams = [UpstreamConfig(row["name"], row["url"]) for row in upstream_rows]
+        self.upstreams = [
+            UpstreamConfig(row["name"], row["url"], row["auth_env"], row["auth_header"]) for row in upstream_rows
+        ]
         self.upstream_ids = {row["name"]: row["id"] for row in upstream_rows}
         self.keys = {
             bytes(row["key_hash"]): ApiKey(row["id"], row["key_prefix"], row["agent_id"], row["agent"])

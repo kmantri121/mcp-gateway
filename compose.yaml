@@ -60,6 +60,12 @@ services:
       PGSSLMODE: disable
       REDIS_HOST: redis
       REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    # Tokens for upstreams that need one (UPSTREAM_GITHUB_TOKEN=...), named by the upstreams
+    # table's auth_env. A separate file from .env, so the gateway never sees the other
+    # passwords there, and only this container gets them. Optional: no file, no tokens.
+    env_file:
+      - path: ${UPSTREAM_SECRETS_FILE:-upstream-secrets.env}
+        required: false
     # Waits for the migrations, because its list of upstreams is in the database. For the
     # upstreams, start order only: it connects to each one as soon as it's up.
     depends_on:

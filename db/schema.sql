@@ -254,6 +254,10 @@ CREATE TABLE public.upstreams (
     url text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     disabled_at timestamp with time zone,
+    auth_env text,
+    auth_header text DEFAULT 'Authorization'::text NOT NULL,
+    CONSTRAINT upstreams_auth_env_check CHECK ((auth_env ~ '^UPSTREAM_[A-Z0-9_]{1,100}$'::text)),
+    CONSTRAINT upstreams_auth_header_check CHECK (((auth_header ~ '^[A-Za-z0-9-]{1,64}$'::text) AND (lower(auth_header) <> ALL (ARRAY['host'::text, 'content-type'::text, 'content-length'::text, 'accept'::text, 'connection'::text, 'transfer-encoding'::text, 'mcp-session-id'::text, 'mcp-protocol-version'::text, 'last-event-id'::text])))),
     CONSTRAINT upstreams_name_check CHECK ((name ~ '^[a-z][a-z0-9]*(_[a-z0-9]+)*$'::text)),
     CONSTRAINT upstreams_url_check CHECK ((url ~ '^https?://'::text))
 );
@@ -534,4 +538,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261027000001'),
     ('20261213000001'),
     ('20261213000002'),
-    ('20261214000001');
+    ('20261214000001'),
+    ('20261215000001');

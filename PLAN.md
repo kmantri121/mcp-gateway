@@ -29,7 +29,7 @@ Phases run in order; each item gets its date when it's done.
 | --- | --- | --- |
 | 1. Gateway core | Two upstreams in Docker, the gateway routing between them, the database schema | Done 23 Oct |
 | 2. Access control | Settings in PostgreSQL, API keys, permissions, rate limits, audit log, idempotency keys | Done 14 Dec |
-| 2b. Any MCP server | Every page of tools, credentials for upstreams, then resources, prompts, and questions mid-call | Not started |
+| 2b. Any MCP server | Every page of tools, credentials for upstreams, then resources, prompts, and questions mid-call | In progress: tool pages and credentials done |
 | 3. Testing and CI | Unit, integration, and concurrency tests; GitHub Actions | Partly done early |
 | 4. Deploy and measure | EC2 with HTTPS, a k6 load test, the final README | Not started |
 | Later | Kafka audit service, Kubernetes, OAuth | Not started |
@@ -78,7 +78,7 @@ Design questions: What goes wrong if the rate limiter is not atomic? How do cach
 Added 14 Dec after checking what kinds of server the gateway can front. Nothing in the gateway names a server, but it only passes tools through, and some servers need more. In order:
 
 - [x] Read every page of an upstream's tool list (a server with many tools lost all but the first page)
-- [ ] Credentials for upstreams: a server that needs its own API key or login can be added, with the secret stored safely (design decision first)
+- [x] Credentials for upstreams: the row names an `UPSTREAM_` variable, the token lives in `upstream-secrets.env`, sent as a header (15 Dec)
 - [ ] Resources and prompts passed through, with permissions, like tools
 - [ ] Questions from a server in the middle of a call (elicitation, the 2026-07-28 "input required" result) passed to the agent and back
 - [ ] Known limit, documented: upstreams must speak Streamable HTTP; a stdio-only server runs behind an adapter, as Filesystem does with Supergateway

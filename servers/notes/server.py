@@ -4,6 +4,7 @@ Notes are kept in memory and saved to a JSON file after every change, so they
 survive restarts. The file path comes from NOTES_FILE.
 """
 
+import hmac
 import json
 import os
 from datetime import UTC, datetime
@@ -122,17 +123,39 @@ async def health(request: Request) -> Response:
     return JSONResponse({"status": "ok"})
 
 
+class RequireToken:
+    """Refuses every request without "Authorization: Bearer <REQUIRED_TOKEN>" with a 401.
+    /health stays open for Docker's health check. Used by the system tests to stand in for an
+    upstream that needs a login, like GitHub's."""
+
+    def __init__(self, app, token: str):
+        self.app = app
+        self.expected = f"Bearer {token}".encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"] != "/health":
+            sent = dict(scope["headers"]).get(b"authorization", b"")
+            if not hmac.compare_digest(sent, self.expected):  # same time for every wrong token
+                await JSONResponse({"error": "unauthorized"}, status_code=401)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 if __name__ == "__main__":
-    server.run(
-        "streamable-http",
-        # Loopback by default; the container sets HOST=0.0.0.0 so Docker can forward traffic in.
-        host=os.environ.get("HOST", "127.0.0.1"),
-        port=8001,
-        # Binding to 0.0.0.0 turns off the SDK's automatic DNS-rebinding protection,
-        # so turn it back on explicitly: reject requests whose Host or Origin isn't expected.
-        # ALLOWED_HOSTS adds names like "notes:*", which the gateway uses inside Docker.
-        transport_security=TransportSecuritySettings(
-            allowed_hosts=os.environ.get("ALLOWED_HOSTS", "localhost:*,127.0.0.1:*").split(","),
-            allowed_origins=["http://localhost:*", "http://127.0.0.1:*"],
-        ),
+    # Loopback by default; the container sets HOST=0.0.0.0 so Docker can forward traffic in.
+    host = os.environ.get("HOST", "127.0.0.1")
+    # Binding to 0.0.0.0 turns off the SDK's automatic DNS-rebinding protection,
+    # so turn it back on explicitly: reject requests whose Host or Origin isn't expected.
+    # ALLOWED_HOSTS adds names like "notes:*", which the gateway uses inside Docker.
+    security = TransportSecuritySettings(
+        allowed_hosts=os.environ.get("ALLOWED_HOSTS", "localhost:*,127.0.0.1:*").split(","),
+        allowed_origins=["http://localhost:*", "http://127.0.0.1:*"],
     )
+    token = os.environ.get("REQUIRED_TOKEN", "")
+    if token:
+        import uvicorn
+
+        app = server.streamable_http_app(transport_security=security, host=host)
+        uvicorn.run(RequireToken(app, token), host=host, port=8001)
+    else:
+        server.run("streamable-http", host=host, port=8001, transport_security=security)
