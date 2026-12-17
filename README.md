@@ -240,6 +240,7 @@ docker compose -f compose.yaml -f compose.prod.yaml up -d --build
 - **Caddy** (`deploy/Caddyfile`) gets a free Let's Encrypt certificate and renews it by itself, proving the name over 443 alone, so port 80 stays closed.
 - **Only `/mcp` is public.** `/health` and everything else answer 404 from outside; check health from the server with `curl 127.0.0.1:8000/health`.
 - **Every service restarts by itself** after a crash or a reboot (production file only).
+- **Keep the shell's umask at 022 when pulling.** Caddy runs with no capabilities, so it can't read a `Caddyfile` that `git pull` wrote as owner-only (found on the first deploy); `.env` alone stays private.
 
 ## Container hardening
 

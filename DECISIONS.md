@@ -810,6 +810,7 @@ Standard choices, approved together:
 - **Caddy locked down like the rest:** read-only, no capabilities but binding 443, no admin API.
 - **Options considered:** an AWS load balancer with a free AWS certificate (about $16 a month, too much for one server); Nginx with certbot (works, but renewal is a separate job to keep running).
 - **Interview line:** "Caddy terminates TLS and renews its own certificate; only /mcp is routed, so the health page with internal names isn't public."
+- **Found on the first deploy:** `git pull` under `umask 077` (set to make `.env` private) wrote the `Caddyfile` owner-only, and Caddy, with every capability dropped, couldn't read it. The lockdown worked as designed; the file was made world-readable, since it holds no secrets.
 
 ---
 
