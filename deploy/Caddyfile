@@ -1,0 +1,31 @@
+# The public front door on the server: HTTPS on 443, a free Let's Encrypt certificate that
+# Caddy gets and renews by itself, and only /mcp passed to the gateway. Used by
+# compose.prod.yaml; the Mac setup has no Caddy.
+{
+	# No admin API: nothing can change this config while it runs.
+	admin off
+}
+
+{$DOMAIN} {
+	tls {
+		issuer acme {
+			# Port 80 stays closed, so prove the name over 443 alone (TLS-ALPN).
+			disable_http_challenge
+		}
+	}
+
+	# Agents' requests. flush_interval -1 passes streamed answers on as they arrive.
+	handle /mcp* {
+		reverse_proxy gateway:8000 {
+			flush_interval -1
+		}
+	}
+
+	# Everything else, /health included (it lists the upstreams), stays private.
+	handle {
+		respond 404
+	}
+
+	header -Server
+	log
+}

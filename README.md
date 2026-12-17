@@ -228,6 +228,19 @@ uv run pytest -m system  # full-system tests: about 9 minutes
 - **Full-system tests** (`tests/system/`) start a throwaway copy of the whole stack (Compose project `mcp-gateway-test`, gateway on port 18000, fresh volumes and random passwords), check that healthy upstreams keep their connections, replay real failures (restarts, a stopped server, a frozen server, 50 concurrent calls, escape attempts, database permission attacks, disabling an upstream with SQL, stopping the database, requests without a key, revoking a key, disabling an agent, permission rules changing while agents are connected, the admin command, the database refusing a duplicate rate limit, every call reaching the audit log, `verify-audit` catching an edited and a deleted row, killing the gateway mid-write, retried and simultaneous writes with one idempotency key, and an upstream that needs a token: missing, wrong, then right, never written to a log), then delete it, even if a test fails. The everyday stack and its data are never touched.
 - pytest is a development-only dependency; the Docker images don't include it.
 
+## Deploy (one server)
+
+The live copy runs on one AWS EC2 `t4g.small` (ARM, Ubuntu 24.04) with Docker. Only port 443 is open; the terminal is AWS Session Manager, so there is no SSH port and no key file.
+
+```bash
+# on the server, once: .env with new random passwords, plus DOMAIN=<name>.duckdns.org
+docker compose -f compose.yaml -f compose.prod.yaml up -d --build
+```
+
+- **Caddy** (`deploy/Caddyfile`) gets a free Let's Encrypt certificate and renews it by itself, proving the name over 443 alone, so port 80 stays closed.
+- **Only `/mcp` is public.** `/health` and everything else answer 404 from outside; check health from the server with `curl 127.0.0.1:8000/health`.
+- **Every service restarts by itself** after a crash or a reboot (production file only).
+
 ## Container hardening
 
 All containers run as a non-root user, with a read-only filesystem (only their data volume and an in-memory `/tmp` are writable), no Linux capabilities, `no-new-privileges`, and a memory cap (256 MB; PostgreSQL 384 MB; the migration runner 128 MB).
@@ -236,6 +249,8 @@ All containers run as a non-root user, with a read-only filesystem (only their d
 
 ```
 compose.yaml                         Services for local development
+compose.prod.yaml                    The server's additions: Caddy on 443, restart rules
+deploy/Caddyfile                     HTTPS and the one public path, /mcp
 gateway/server.py                    The gateway's MCP endpoint: merged tool list, routing, /health
 gateway/upstreams.py                 Connections to upstreams: reconnects, retries, timeouts
 gateway/db.py                        PostgreSQL: settings copy, log-row queue, fail-closed limits

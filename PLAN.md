@@ -101,7 +101,9 @@ Design questions: Why test the limiter under real concurrency instead of in sequ
 ## Phase 4: Deploy and measure
 
 - [ ] AWS budget alert first, then one free-tier EC2 instance running the Compose stack
-- [ ] HTTPS through Caddy with a free DuckDNS subdomain; only port 443 open; secrets in a `.env` file on the server, never in the repo
+  - [x] Account with MFA on the root login, and a zero-spend budget alert (17 Dec)
+  - [x] EC2 `t4g.small` (ARM, Ubuntu 24.04, 20 GB, 2 GB swap), only port 443 open, terminal through Session Manager; stack healthy (18 Dec)
+- [ ] HTTPS through Caddy with a free DuckDNS subdomain (Caddyfile and `compose.prod.yaml` written 18 Dec); only port 443 open; secrets in a `.env` file on the server, never in the repo
 - [ ] A k6 load test measuring the gateway's added latency (p50 and p95 against calling an upstream directly) and the limiter's accuracy under load
 - [ ] README with the architecture diagram, key design decisions, a short threat model, measured numbers, and a demo video
 - [ ] A real MCP client connected to the deployed gateway

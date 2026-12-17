@@ -793,6 +793,24 @@ Standard choices, approved together:
 - **Every action pinned to a commit,** not a tag: a hijacked tag can't change what runs (the tj-actions attack of March 2025 worked by moving tags).
 - **Interview line:** "CI holds no secrets: tests make their own passwords, the registry login is a token that dies with the job, and every action is pinned by commit."
 
+### Gateway image: public on GitHub Container Registry (15 Dec)
+- **Public,** so the server pulls it with no login to store.
+- **Safe because:** the image holds only `pyproject.toml`, `uv.lock`, and `gateway/`; every password and token comes in through the environment when it runs. `.dockerignore` keeps `.env` and `upstream-secrets.env` out of the build, and CI builds from a fresh checkout that never has them.
+
+### Server: the defaults (18 Dec)
+- **One EC2 `t4g.small`** (ARM, 2 GB), Ubuntu 24.04, 20 GB disk, 2 GB swap so image builds can't run out of memory. The stack uses about 300 MB.
+- **Only port 443 open; no SSH.** The terminal is AWS Session Manager, through a role that can do nothing else, so there's no port 22 to attack and no key file to lose.
+- **Its own random passwords,** made on the server and never seen or copied.
+- **Interview line:** "The only open port is 443. I get a shell through Session Manager, authenticated by my AWS login, so there's no SSH port to scan."
+
+### HTTPS: the defaults (18 Dec)
+- **Caddy in front,** with a free DuckDNS name and a Let's Encrypt certificate it renews by itself. In `compose.prod.yaml`, so the Mac setup doesn't change.
+- **Port 80 closed:** Caddy proves the name over 443 (TLS-ALPN), so the firewall stays at one port.
+- **Only `/mcp` is forwarded.** `/health` lists the upstreams, so outside it's a 404; it's checked from the server itself.
+- **Caddy locked down like the rest:** read-only, no capabilities but binding 443, no admin API.
+- **Options considered:** an AWS load balancer with a free AWS certificate (about $16 a month, too much for one server); Nginx with certbot (works, but renewal is a separate job to keep running).
+- **Interview line:** "Caddy terminates TLS and renews its own certificate; only /mcp is routed, so the health page with internal names isn't public."
+
 ---
 
 ## 14. Still to decide
