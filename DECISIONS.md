@@ -826,10 +826,11 @@ Standard choices, approved together:
 
 ### Monitoring: Prometheus and Grafana (20 Dec)
 - **Prometheus reads `/metrics` every 5 seconds;** Grafana draws a dashboard kept as JSON in the repo, with its data source, so a fresh start needs no clicking.
-- **Opt-in file, `compose.monitoring.yaml`:** the everyday stack stays light. Prometheus keeps 7 days (256 MB cap, about 80 MB used); Grafana 192 MB (about 110 MB used).
+- **Opt-in file, `compose.monitoring.yaml`:** the everyday stack stays light. Prometheus keeps 7 days (256 MB cap, about 80 MB used); Grafana 512 MB (about 400 MB used with someone logged in).
 - **`/metrics` needs no key but is never public:** Caddy forwards only `/mcp`, and on the Mac the port is on 127.0.0.1.
 - **On the server, Grafana is at `/grafana/` behind two locks:** a Caddy password, then Grafana's own login; no sign-up, no anonymous access. Caddy removes its own password header before Grafana, which also has header logins off.
 - **Found while building:** a bcrypt hash starts with `$2a$`, which Compose reads as variables in `.env`; Caddy also accepts the hash base64-encoded, which has no `$`.
+- **Found on first real use:** with a browser logged in, Grafana at a 192 MB cap sat at 400–680% CPU and pages timed out. Raising the cap to 512 MB brought it to 2% CPU and 0.05 s pages. The idle test had measured only 110 MB.
 - **Option considered:** keeping Grafana fully private behind a Session Manager tunnel (more secure, but needs AWS keys and tools on the Mac, and no phone access).
 - **Interview line:** "Grafana is the only public page besides /mcp, and it has two independent locks."
 

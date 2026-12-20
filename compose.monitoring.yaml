@@ -60,7 +60,9 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 192m
+    # Grafana 13 uses about 400 MB once someone is logged in; at 192m it spent
+    # its time freeing memory and pages timed out.
+    mem_limit: 512m
 
 volumes:
   prometheus-data:

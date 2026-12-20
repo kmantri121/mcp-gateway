@@ -143,7 +143,7 @@ docker compose -f compose.yaml -f compose.monitoring.yaml up -d
 open http://localhost:3000            # user admin; the "MCP Gateway" dashboard opens first
 ```
 
-- **Opt-in:** a separate file, so the everyday stack stays as light as before. Prometheus keeps 7 days (256 MB cap); Grafana 192 MB.
+- **Opt-in:** a separate file, so the everyday stack stays as light as before. Prometheus keeps 7 days (256 MB cap); Grafana 512 MB.
 - **`/metrics` is never public:** no key needed, but Caddy forwards only `/mcp`, and on the Mac the port is on 127.0.0.1.
 - **On the server, Grafana is at `/grafana/` behind two locks:** a Caddy password (stored as a base64 bcrypt hash), then Grafana's own login. No sign-up, no anonymous viewers.
 - **Labels stay bounded:** a tool name an agent made up is counted as `unknown`, and there's no agent label (per-agent detail is in the audit log).
