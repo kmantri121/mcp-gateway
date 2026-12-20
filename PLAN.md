@@ -31,7 +31,7 @@ Phases run in order; each item gets its date when it's done.
 | 2. Access control | Settings in PostgreSQL, API keys, permissions, rate limits, audit log, idempotency keys | Done 14 Dec |
 | 2b. Any MCP server | Every page of tools and credentials for upstreams; resources, prompts, and questions mid-call after Phase 4 | Must-haves done 15 Dec |
 | 3. Testing and CI | Unit, integration, and concurrency tests; GitHub Actions | Done 15 Dec |
-| 4. Deploy and measure | EC2 with HTTPS, a k6 load test, the final README | Not started |
+| 4. Deploy and measure | EC2 with HTTPS, a k6 load test, the final README | In progress: live over HTTPS 18 Dec |
 | Later | Kafka audit service, Kubernetes, OAuth | Not started |
 
 ## Phase 1: Gateway core

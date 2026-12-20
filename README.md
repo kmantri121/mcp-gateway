@@ -6,7 +6,7 @@ A gateway that sits between AI agents and the MCP servers they use, so every too
 
 ## Status
 
-Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstream MCP servers, and a regression suite guards all of it. Phase 2 (access control) is done too: settings in PostgreSQL, API keys, per-agent permissions, rate limits in Redis, a tamper-evident audit log, and idempotency keys. Phase 2b made it work with servers that page their tool lists or need a token. Phase 3 is done: every push runs all tests on GitHub Actions. Next: the deploy (Phase 4). See the timeline in [PLAN.md](PLAN.md).
+Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstream MCP servers, and a regression suite guards all of it. Phase 2 (access control) is done too: settings in PostgreSQL, API keys, per-agent permissions, rate limits in Redis, a tamper-evident audit log, and idempotency keys. Phase 2b made it work with servers that page their tool lists or need a token. Phase 3 is done: every push runs all tests on GitHub Actions. Phase 4 has started: the gateway is live over HTTPS on one AWS server (only `/mcp` is public, and it needs a key). Next: connecting a real MCP client, then a k6 load test. See the timeline in [PLAN.md](PLAN.md).
 
 | Component | State |
 | --- | --- |

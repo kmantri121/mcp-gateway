@@ -2,7 +2,7 @@
 
 Every design decision in this project, why it was made, what it cost, and how to explain it in an interview. Read it top to bottom before an interview; each section stands on its own if you only have five minutes.
 
-Last updated: 5 Dec 2026 (the log queue is flushed on shutdown).
+Last updated: 18 Dec 2026 (live over HTTPS on one EC2 server).
 
 ## Contents
 
@@ -46,6 +46,11 @@ Last updated: 5 Dec 2026 (the log queue is flushed on shutdown).
 ## 2. What exists today
 
 ```
+The live server (AWS EC2 t4g.small, only port 443 open)
+  │
+  └─ https://<name>.duckdns.org/mcp ──▶ container "caddy"   (Let's Encrypt, only /mcp passed on)
+                                          └─▶ the same stack as below
+
 Your Mac
   │
   └─ 127.0.0.1:8000 ──▶ container "gateway"        (Python, MCP SDK 2.3.0, low-level Server)
@@ -62,7 +67,7 @@ Your Mac
                               allowed directory: volume exports
 
   container "postgres"   PostgreSQL 18, no published port, volume pgdata
-                         7 tables; the gateway reads its settings here
+                         8 tables; the gateway reads its settings here
                          (upstreams, keys, rules, rate limits) and records changes
   container "redis"      Redis 8.12, no published port, memory only
                          the rate-limit buckets, taken by one Lua script per call
@@ -79,7 +84,7 @@ Your Mac
 - Every call is written to `audit_log`, secrets blanked, in one hash chain; `admin verify-audit` checks it. A write is sent only after its "started" row is saved.
 - Idempotency keys: an agent may send `idempotency-key` in a write's `_meta`; a retry with it is never sent twice, for any upstream.
 - Upstreams that need a token: the row names an `UPSTREAM_` variable; the token stays in `upstream-secrets.env`, never in the database.
-- Phase 2 is done, and Phase 2b's must-haves (all tool pages, upstream credentials). CI runs every test on every push (green since 15 Dec). Next: the deploy; resources, prompts, and questions mid-call after that.
+- Phase 2 is done, and Phase 2b's must-haves (all tool pages, upstream credentials). CI runs every test on every push (green since 15 Dec). Live over HTTPS on one EC2 server since 18 Dec. Next: a real MCP client, then the k6 load test; resources, prompts, and questions mid-call after Phase 4.
 
 ---
 
