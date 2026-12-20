@@ -1,0 +1,9 @@
+# Loads every dashboard in /etc/grafana/dashboards (the repo's JSON). Edits in the UI aren't
+# saved back: change the JSON in git instead.
+apiVersion: 1
+providers:
+  - name: mcp-gateway
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards

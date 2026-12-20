@@ -18,11 +18,15 @@ from dataclasses import dataclass
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from gateway.metrics import AUTH_REJECTIONS
+
 log = logging.getLogger("gateway.auth")
 
 KEY_START = "gw_"
 LABEL_LENGTH = 8
-OPEN_PATHS = {"/health"}  # status only, no tools; Docker's healthcheck calls it without a key
+# Status only, no tools. Docker's healthcheck calls /health and Prometheus reads /metrics without
+# a key; neither is public (Caddy forwards only /mcp, and the Mac binds the port to 127.0.0.1).
+OPEN_PATHS = {"/health", "/metrics"}
 
 
 @dataclass(frozen=True)
@@ -80,6 +84,7 @@ class RequireApiKey:
         key = self.db.authenticate(token) if token else None
         if key is None:
             # The same answer for missing, unknown, and revoked keys, so a caller learns nothing.
+            AUTH_REJECTIONS.inc()
             log.warning("refused a request without a valid API key%s",
                         f" (label {label(token)})" if token else "")
             response = JSONResponse(

@@ -35,8 +35,9 @@ from starlette.routing import Route
 from gateway import idempotency
 from gateway.audit import AuditRow, redact
 from gateway.auth import ApiKey, RequireApiKey
-from gateway.idempotency import BadKey, Claim
+from gateway import metrics
 from gateway.db import Database
+from gateway.idempotency import BadKey, Claim
 from gateway.ratelimits import Buckets
 from gateway.upstreams import SEPARATOR, OutcomeUnknown, Upstreams, UpstreamUnavailable
 
@@ -49,6 +50,7 @@ CONNECTIONS_GRACE_SECONDS = 3
 db = Database()
 upstreams = Upstreams(on_change=db.on_upstream_change)
 buckets = Buckets(on_change=db.on_redis_change)
+metrics.register_state(lambda: (upstreams, db, buckets))
 
 
 @asynccontextmanager
@@ -209,6 +211,15 @@ async def call_tool(ctx, params: CallToolRequestParams) -> CallToolResult:
     arguments = params.arguments or {}
     audit = AuditRow(params.name, caller.agent_id if caller else None, caller.key_id if caller else None,
                      redact(arguments), db.upstream_ids.get(params.name.partition(SEPARATOR)[0]))
+    try:
+        return await _handle_call(caller, params, arguments, audit)
+    finally:
+        # Every call is counted once, however it ended, from the same decision the audit row has.
+        metrics.observe_call(audit, upstreams.knows, SEPARATOR)
+
+
+async def _handle_call(caller: ApiKey | None, params: CallToolRequestParams, arguments: dict,
+                       audit: AuditRow) -> CallToolResult:
     # Fail closed: a call the gateway can't check or record is refused, never sent.
     if reason := db.refuse_reason():
         db.record(audit.finish("denied", reason=f"gateway: {reason}"))
@@ -284,9 +295,10 @@ if __name__ == "__main__":
             allowed_hosts=["localhost:*", "127.0.0.1:*"],
             allowed_origins=["http://localhost:*", "http://127.0.0.1:*"],
         ),
-        custom_starlette_routes=[Route("/health", health, methods=["GET"])],
+        custom_starlette_routes=[Route("/health", health, methods=["GET"]),
+                                 Route("/metrics", metrics.metrics_endpoint, methods=["GET"])],
     )
-    # Every request except /health must carry a valid API key.
+    # Every request except /health and /metrics must carry a valid API key.
     # On shutdown, wait at most 3 seconds for agent requests still in progress. With no limit, one
     # call still in progress (say, to a frozen upstream) would use up Docker's 10 seconds and the
     # log queue would never be flushed. Idle connections are closed at once and don't count.

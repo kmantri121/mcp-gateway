@@ -15,7 +15,7 @@ Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstrea
 | Filesystem MCP server (`servers/filesystem`) | Running in Docker behind Supergateway, limited to an `exports` volume, reachable only through the gateway |
 | PostgreSQL (`db/`) | Running in Docker; the gateway reads its upstream list from it and records upstreams going down and up |
 | Redis | Running in Docker, memory only; holds the rate-limit buckets |
-| Tests (`tests/`) | 192 fast tests and 48 full-system tests, all passing |
+| Tests (`tests/`) | 196 fast tests and 49 full-system tests, all passing |
 
 ## Requirements
 
@@ -133,6 +133,21 @@ The gateway sends a call with a given key at most once, whatever the upstream. A
 - `docker compose down` stops everything and keeps saved notes and exported files.
 - `docker compose down -v` also deletes them, and the database (the `notes-data`, `exports`, and `pgdata` volumes).
 
+### Monitoring: Prometheus and Grafana
+
+The gateway serves numbers at `/metrics`: calls by upstream, tool, and outcome (ok, tool_error, denied, rate_limited, unavailable, unknown), call latency as a histogram, 401s, and whether each upstream, PostgreSQL, and Redis is up, plus the audit queue. Prometheus reads them every 5 seconds and Grafana draws them on a ready-made dashboard (`deploy/monitoring/`).
+
+```bash
+# add GRAFANA_ADMIN_PASSWORD to .env, then:
+docker compose -f compose.yaml -f compose.monitoring.yaml up -d
+open http://localhost:3000            # user admin; the "MCP Gateway" dashboard opens first
+```
+
+- **Opt-in:** a separate file, so the everyday stack stays as light as before. Prometheus keeps 7 days (256 MB cap); Grafana 192 MB.
+- **`/metrics` is never public:** no key needed, but Caddy forwards only `/mcp`, and on the Mac the port is on 127.0.0.1.
+- **On the server, Grafana is at `/grafana/` behind two locks:** a Caddy password (stored as a base64 bcrypt hash), then Grafana's own login. No sign-up, no anonymous viewers.
+- **Labels stay bounded:** a tool name an agent made up is counted as `unknown`, and there's no agent label (per-agent detail is in the audit log).
+
 ### Test with MCP Inspector
 
 ```bash
@@ -235,6 +250,8 @@ The live copy runs on one AWS EC2 `t4g.small` (ARM, Ubuntu 24.04) with Docker. O
 ```bash
 # on the server, once: .env with new random passwords, plus DOMAIN=<name>.duckdns.org
 docker compose -f compose.yaml -f compose.prod.yaml up -d --build
+# with monitoring (Grafana at https://<name>.duckdns.org/grafana/):
+docker compose -f compose.yaml -f compose.prod.yaml -f compose.monitoring.yaml up -d --build
 ```
 
 - **Caddy** (`deploy/Caddyfile`) gets a free Let's Encrypt certificate and renews it by itself, proving the name over 443 alone, so port 80 stays closed.
@@ -251,6 +268,8 @@ All containers run as a non-root user, with a read-only filesystem (only their d
 ```
 compose.yaml                         Services for local development
 compose.prod.yaml                    The server's additions: Caddy on 443, restart rules
+compose.monitoring.yaml              Optional: Prometheus and Grafana
+deploy/monitoring/                   Prometheus config, Grafana data source and dashboard (as code)
 deploy/Caddyfile                     HTTPS and the one public path, /mcp
 gateway/server.py                    The gateway's MCP endpoint: merged tool list, routing, /health
 gateway/upstreams.py                 Connections to upstreams: reconnects, retries, timeouts

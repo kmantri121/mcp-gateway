@@ -77,7 +77,7 @@ Your Mac
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
 - All five containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB; Redis 64 MB).
 - The gateway checks both upstreams every 10 seconds by asking for their tool list (a ping until 6 Dec; see section 13).
-- Regression tests: `uv run pytest` (192 fast tests, a few seconds) and `uv run pytest -m system` (48 full-system tests, about 11 minutes, on a throwaway copy of the stack).
+- Regression tests: `uv run pytest` (196 fast tests, a few seconds) and `uv run pytest -m system` (49 full-system tests, about 11 minutes, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
 - PostgreSQL uses about 23 MB of its 384 MB cap; Redis about 27 MB of its 64 MB.
 - Every request needs an API key (`Authorization: Bearer gw_...`); keys are made with `docker compose run --rm admin`.
@@ -816,6 +816,22 @@ Standard choices, approved together:
 - **Options considered:** an AWS load balancer with a free AWS certificate (about $16 a month, too much for one server); Nginx with certbot (works, but renewal is a separate job to keep running).
 - **Interview line:** "Caddy terminates TLS and renews its own certificate; only /mcp is routed, so the health page with internal names isn't public."
 - **Found on the first deploy:** `git pull` under `umask 077` (set to make `.env` private) wrote the `Caddyfile` owner-only, and Caddy, with every capability dropped, couldn't read it. The lockdown worked as designed; the file was made world-readable, since it holds no secrets.
+
+### Monitoring: what is measured (20 Dec)
+- **Counted as they happen:** every tool call by upstream, tool, and outcome; call latency as a histogram (p50, p95, p99); 401s.
+- **Read when Prometheus asks:** each upstream, PostgreSQL, and Redis up or down; audit rows waiting; settings age. Read from the same state as `/health`, so the two never disagree.
+- **Counted in one place:** a `finally` around the call handler, from the same decision the audit row records, so every call is counted once however it ends.
+- **Bounded labels:** a made-up tool name is counted as `unknown`, and there's no agent label, so no caller can grow Prometheus's memory with new label values. Per-agent detail is in the audit log.
+- **Interview line:** "Metrics are counted from the same decision as the audit row, and every label value is one the gateway controls, so a caller can't blow up cardinality."
+
+### Monitoring: Prometheus and Grafana (20 Dec)
+- **Prometheus reads `/metrics` every 5 seconds;** Grafana draws a dashboard kept as JSON in the repo, with its data source, so a fresh start needs no clicking.
+- **Opt-in file, `compose.monitoring.yaml`:** the everyday stack stays light. Prometheus keeps 7 days (256 MB cap, about 80 MB used); Grafana 192 MB (about 110 MB used).
+- **`/metrics` needs no key but is never public:** Caddy forwards only `/mcp`, and on the Mac the port is on 127.0.0.1.
+- **On the server, Grafana is at `/grafana/` behind two locks:** a Caddy password, then Grafana's own login; no sign-up, no anonymous access. Caddy removes its own password header before Grafana, which also has header logins off.
+- **Found while building:** a bcrypt hash starts with `$2a$`, which Compose reads as variables in `.env`; Caddy also accepts the hash base64-encoded, which has no `$`.
+- **Option considered:** keeping Grafana fully private behind a Session Manager tunnel (more secure, but needs AWS keys and tools on the Mac, and no phone access).
+- **Interview line:** "Grafana is the only public page besides /mcp, and it has two independent locks."
 
 ---
 

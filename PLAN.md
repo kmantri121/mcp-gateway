@@ -104,6 +104,7 @@ Design questions: Why test the limiter under real concurrency instead of in sequ
   - [x] Account with MFA on the root login, and a zero-spend budget alert (17 Dec)
   - [x] EC2 `t4g.small` (ARM, Ubuntu 24.04, 20 GB, 2 GB swap), only port 443 open, terminal through Session Manager; stack healthy (18 Dec)
 - [x] HTTPS through Caddy with a free DuckDNS subdomain (live 18 Dec: /health 404 outside, /mcp 401 without a key, ports 80 and 8000 closed); only port 443 open; secrets in a `.env` file on the server, never in the repo
+- [x] Monitoring: `/metrics` on the gateway, Prometheus and Grafana with a dashboard as code; Grafana at `/grafana/` on the server behind a Caddy password and its own login (20 Dec)
 - [ ] A k6 load test measuring the gateway's added latency (p50 and p95 against calling an upstream directly) and the limiter's accuracy under load
 - [ ] README with the architecture diagram, key design decisions, a short threat model, measured numbers, and a demo video
 - [ ] A real MCP client connected to the deployed gateway

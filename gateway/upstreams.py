@@ -321,6 +321,12 @@ class Upstreams:
     def status(self) -> dict[str, str]:
         return {name: "up" if u.client else "down" for name, u in self._by_name.items()}
 
+    def knows(self, name: str) -> bool:
+        """Whether a prefixed tool name is one an upstream has listed (for metric labels)."""
+        upstream_name, _, tool_name = name.partition(SEPARATOR)
+        upstream = self._by_name.get(upstream_name)
+        return upstream is not None and tool_name in upstream.tools
+
     def list_tools(self, allowed: Allowed | None = None) -> list[Tool]:
         """Every tool from every connected upstream that `allowed` lets through, renamed with
         its upstream's prefix.

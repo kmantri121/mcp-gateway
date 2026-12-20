@@ -1,0 +1,10 @@
+# Prometheus reads the gateway's /metrics over Docker's private network every 5 seconds:
+# often enough to watch a load test live. Started by compose.monitoring.yaml.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: gateway
+    static_configs:
+      - targets: ["gateway:8000"]

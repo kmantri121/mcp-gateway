@@ -21,7 +21,20 @@
 		}
 	}
 
-	# Everything else, /health included (it lists the upstreams), stays private.
+	# Grafana (compose.monitoring.yaml), behind two locks: this password, then Grafana's own
+	# login. The hash is bcrypt, base64-encoded so .env has no "$" for Compose to misread.
+	# Caddy's Authorization header is removed before Grafana, which never sees this password.
+	redir /grafana /grafana/
+	handle /grafana/* {
+		basic_auth {
+			{$GRAFANA_BASIC_AUTH_USER} {$GRAFANA_BASIC_AUTH_HASH}
+		}
+		reverse_proxy grafana:3000 {
+			header_up -Authorization
+		}
+	}
+
+	# Everything else, /health and /metrics included (they name the upstreams), stays private.
 	handle {
 		respond 404
 	}

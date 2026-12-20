@@ -267,6 +267,9 @@ async def test_the_gateway_refuses_calls_it_cannot_check(monkeypatch):
         async def call_tool(self, name, arguments):
             sent.append(name)
 
+        def knows(self, name):
+            return True
+
     monkeypatch.setattr(server, "db", database(FakePool()))  # never started: no copy yet
     monkeypatch.setattr(server, "upstreams", Spy())
     result = await server.call_tool(None, CallToolRequestParams(name="notes__search_notes", arguments={}))

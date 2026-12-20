@@ -10,6 +10,7 @@ import anyio
 import pytest
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolRequestParams, CallToolResult, TextContent, Tool, ToolAnnotations
+from prometheus_client import REGISTRY, generate_latest
 
 from gateway import server
 from gateway.audit import AuditRow
@@ -490,3 +491,44 @@ async def test_a_bad_key_is_refused_before_anything_is_sent(notes, bad):
     set_rules(Rule(BOT, "notes", "add_note", "allow"))
     result = await call("notes__add_note", {"text": "hi"}, key=bad)
     assert result.structured_content == {"error": "invalid_idempotency_key"} and notes.calls == []
+
+
+# --- metrics --------------------------------------------------------------------------------
+
+
+def calls_counted(upstream, tool, outcome):
+    return REGISTRY.get_sample_value("gateway_tool_calls_total",
+                                     {"upstream": upstream, "tool": tool, "outcome": outcome}) or 0
+
+
+async def test_every_call_is_counted_with_its_outcome(notes, fake_redis):
+    set_rules()
+    before = (calls_counted("notes", "search_notes", "ok"), calls_counted("notes", "delete_note", "denied"),
+              calls_counted("notes", "search_notes", "rate_limited"),
+              REGISTRY.get_sample_value("gateway_tool_call_duration_seconds_count", {"upstream": "notes"}) or 0)
+    await call("notes__search_notes", {"query": "milk"})
+    with pytest.raises(MCPError):
+        await call("notes__delete_note", {"note_id": 1})  # not allowed: no rule for a destructive tool
+    fake_redis.answer = [1, 900]
+    await call("notes__search_notes", {"query": "milk"})  # rate limited
+    after = (calls_counted("notes", "search_notes", "ok"), calls_counted("notes", "delete_note", "denied"),
+             calls_counted("notes", "search_notes", "rate_limited"),
+             REGISTRY.get_sample_value("gateway_tool_call_duration_seconds_count", {"upstream": "notes"}))
+    assert [a - b for a, b in zip(after, before)] == [1, 1, 1, 1]  # only the call that ran is timed
+
+
+async def test_made_up_tool_names_dont_become_labels(notes):
+    set_rules()
+    before = calls_counted("unknown", "unknown", "denied")
+    for name in ("notes__no_such_tool", "nope__x", "random-name"):
+        with pytest.raises(MCPError):
+            await call(name)
+    assert calls_counted("unknown", "unknown", "denied") - before == 3
+    labels = {s.labels.get("tool") for m in REGISTRY.collect() if m.name == "gateway_tool_calls" for s in m.samples}
+    assert not labels & {"no_such_tool", "x", "random-name"}
+
+
+async def test_the_live_state_is_read_when_prometheus_asks(notes, fake_redis):
+    text = generate_latest(REGISTRY).decode()
+    assert 'gateway_upstream_up{upstream="notes"} 1.0' in text
+    assert "gateway_audit_queue_rows" in text and "gateway_redis_up" in text and "gateway_database_up" in text

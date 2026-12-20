@@ -15,6 +15,10 @@ services:
       - "443:443"
     environment:
       DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+      # The first lock on /grafana/. Make the hash on the server with:
+      #   docker run --rm -it caddy:2.11.9-alpine caddy hash-password | base64 -w0
+      GRAFANA_BASIC_AUTH_USER: ${GRAFANA_BASIC_AUTH_USER:?set GRAFANA_BASIC_AUTH_USER in .env}
+      GRAFANA_BASIC_AUTH_HASH: ${GRAFANA_BASIC_AUTH_HASH:?set GRAFANA_BASIC_AUTH_HASH in .env (base64 of a bcrypt hash)}
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       # The certificate and its key, kept across restarts so Let's Encrypt isn't asked again.

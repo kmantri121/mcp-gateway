@@ -4,6 +4,7 @@ import string
 
 import httpx2
 import pytest
+from prometheus_client import REGISTRY
 
 from gateway.auth import ApiKey, RequireApiKey, hash_key, label, new_key
 
@@ -64,9 +65,11 @@ def test_only_the_hash_and_label_are_stored():
     ],
 )
 async def test_requests_without_a_valid_key_get_401(headers):
+    before = REGISTRY.get_sample_value("gateway_auth_rejections_total") or 0
     async with client() as c:
         response = await c.post("/mcp", headers=headers)
     assert response.status_code == 401
+    assert REGISTRY.get_sample_value("gateway_auth_rejections_total") == before + 1  # counted for Grafana
     assert response.headers["www-authenticate"].startswith("Bearer")
     assert "nobody" not in response.text  # never reached the app
 
@@ -77,9 +80,10 @@ async def test_a_valid_key_reaches_the_app_with_its_agent():
     assert (response.status_code, response.text) == (200, "research-bot")
 
 
-async def test_health_needs_no_key():
+@pytest.mark.parametrize("path", ["/health", "/metrics"])  # private: Caddy forwards only /mcp
+async def test_health_and_metrics_need_no_key(path):
     async with client() as c:
-        response = await c.get("/health")
+        response = await c.get(path)
     assert (response.status_code, response.text) == (200, "nobody")
 
 

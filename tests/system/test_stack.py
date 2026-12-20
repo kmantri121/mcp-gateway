@@ -22,6 +22,7 @@ import httpx2
 import pytest
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
+from prometheus_client.parser import text_string_to_metric_families
 
 pytestmark = [pytest.mark.system, pytest.mark.anyio]
 
@@ -731,6 +732,24 @@ async def test_a_database_outage_does_not_stop_agents_and_loses_no_events():
     wait_for(lambda: container_healthy("postgres"), "postgres to be ready")
     # Queued rows are written once the database is back (retries back off to 30 seconds).
     wait_for(lambda: int(sql(count).stdout) > before, "the queued event to be written", timeout=60)
+
+
+# --- metrics ----------------------------------------------------------------------------------
+
+
+async def test_metrics_count_real_calls():
+    async with gateway() as gw:
+        await gw.call_tool("notes__search_notes", {"query": "metrics"})
+    with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/metrics", timeout=5) as response:
+        text = response.read().decode()  # no key needed; never public (Caddy forwards only /mcp)
+    # Parsed, not matched as text: the library prints labels in its own order.
+    samples = {(s.name, tuple(sorted(s.labels.items()))): s.value
+               for family in text_string_to_metric_families(text) for s in family.samples}
+    assert samples[("gateway_tool_calls_total",
+                    (("outcome", "ok"), ("tool", "search_notes"), ("upstream", "notes")))] >= 1
+    assert samples[("gateway_upstream_up", (("upstream", "notes"),))] == 1
+    assert samples[("gateway_redis_up", ())] == 1
+    assert samples[("gateway_tool_call_duration_seconds_count", (("upstream", "notes"),))] >= 1
 
 
 # --- upstreams that need a token -------------------------------------------------------------
