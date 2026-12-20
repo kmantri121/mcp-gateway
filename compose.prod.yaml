@@ -16,7 +16,8 @@ services:
     environment:
       DOMAIN: ${DOMAIN:?set DOMAIN in .env}
       # The first lock on /grafana/. Make the hash on the server with:
-      #   docker run --rm -it caddy:2.11.9-alpine caddy hash-password | base64 -w0
+      #   printf '%s\n' "$P" | docker run --rm -i caddy:2.11.9-alpine caddy hash-password | tr -d '\n' | base64 -w0
+      # (-i without -t: with a terminal, the "Enter password" prompt would end up in the hash)
       GRAFANA_BASIC_AUTH_USER: ${GRAFANA_BASIC_AUTH_USER:?set GRAFANA_BASIC_AUTH_USER in .env}
       GRAFANA_BASIC_AUTH_HASH: ${GRAFANA_BASIC_AUTH_HASH:?set GRAFANA_BASIC_AUTH_HASH in .env (base64 of a bcrypt hash)}
     volumes:
