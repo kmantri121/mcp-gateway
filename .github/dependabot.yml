@@ -1,18 +1,38 @@
 # Weekly pull requests for newer versions. CI tests each one before it can be merged.
+# Minor and patch updates come as one pull request per package type; major versions come
+# one at a time, since they can break things. PostgreSQL and Node majors are skipped:
+# a new PostgreSQL major can't open the old one's data without a dump and restore, and
+# Node stays on its long-term-support line. Upgrade those by hand, on purpose.
 version: 2
 updates:
   - package-ecosystem: github-actions   # updates the pinned SHAs in ci.yml
     directory: /
     schedule: { interval: weekly }
+    groups:
+      actions: { update-types: [minor, patch] }
   - package-ecosystem: uv               # Python packages in uv.lock
     directory: /
     schedule: { interval: weekly }
+    groups:
+      python: { update-types: [minor, patch] }
   - package-ecosystem: npm              # the Filesystem server and Supergateway
     directory: /servers/filesystem
     schedule: { interval: weekly }
+    groups:
+      node-packages: { update-types: [minor, patch] }
   - package-ecosystem: docker           # base images in the Dockerfiles
     directories: [/gateway, /servers/notes, /servers/filesystem]
     schedule: { interval: weekly }
+    groups:
+      base-images: { update-types: [minor, patch] }
+    ignore:
+      - dependency-name: node
+        update-types: [version-update:semver-major]
   - package-ecosystem: docker-compose   # PostgreSQL, Redis, dbmate, Caddy, Prometheus, Grafana
     directory: /
     schedule: { interval: weekly }
+    groups:
+      services: { update-types: [minor, patch] }
+    ignore:
+      - dependency-name: postgres
+        update-types: [version-update:semver-major]

@@ -836,6 +836,11 @@ Standard choices, approved together:
 - **Option considered:** keeping Grafana fully private behind a Session Manager tunnel (more secure, but needs AWS keys and tools on the Mac, and no phone access).
 - **Interview line:** "Grafana is the only public page besides /mcp, and it has two independent locks."
 
+### Dependency updates: Dependabot (22 Dec)
+- **Weekly pull requests,** each tested by CI. Minor and patch updates come bundled, one pull request per package type; major versions come one at a time.
+- **PostgreSQL and Node majors are skipped.** Its first run proposed PostgreSQL 18 to 19, and CI passed, but only because CI starts with an empty database: version 19 can't open the server's version-18 data without a dump and restore, so merging it would have taken the live gateway down. Node stays on the long-term-support line (24, not 25).
+- **Interview line:** "A green CI isn't proof an upgrade is safe: my tests start from an empty database, so they can't catch a data-format change. That's why some upgrades stay manual."
+
 ### Load test: where and what (21 Dec)
 - **k6 runs on the server, inside its Docker network,** as a throwaway container. Over the internet, 30-80 ms of travel would hide a few milliseconds of gateway; on the 8 GB Mac, k6 and the stack would fight for the CPU (a trial there showed load averages over 100, from macOS's own background work).
 - **Same call both ways:** `search_notes` straight to the notes server, then through the gateway, at 10, 50 and 100 calls a second, a minute each. Short steps, because a t4g server only bursts to full CPU for a while.
