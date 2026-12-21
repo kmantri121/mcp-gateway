@@ -77,7 +77,7 @@ Your Mac
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
 - All five containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB; Redis 64 MB).
 - The gateway checks both upstreams every 10 seconds by asking for their tool list (a ping until 6 Dec; see section 13).
-- Regression tests: `uv run pytest` (196 fast tests, a few seconds) and `uv run pytest -m system` (49 full-system tests, about 11 minutes, on a throwaway copy of the stack).
+- Regression tests: `uv run pytest` (198 fast tests, a few seconds) and `uv run pytest -m system` (49 full-system tests, about 11 minutes, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
 - PostgreSQL uses about 23 MB of its 384 MB cap; Redis about 27 MB of its 64 MB.
 - Every request needs an API key (`Authorization: Bearer gw_...`); keys are made with `docker compose run --rm admin`.
@@ -150,6 +150,7 @@ Your Mac
 - **Why:** in Docker the server must listen on `0.0.0.0`. I read the SDK source and found its DNS-rebinding protection only turns on automatically for `127.0.0.1` or `localhost`, so binding to `0.0.0.0` silently turns it off. I turn it back on with an allow-list. Requests with any other `Host` get HTTP 421.
 - **DNS rebinding:** a malicious web page makes your browser send requests to a server on your own machine. Checking the `Host` header stops it.
 - **For the gateway:** it calls `http://notes:8001`, so the Host is `notes:8001`. Compose adds `notes:*` to the list through `ALLOWED_HOSTS`; without it the gateway would get 421.
+- **Behind Caddy (found 21 Dec, connecting Claude Code):** requests arrive addressed to the public name, so the live gateway answered 421 to every call with a valid key. My earlier live checks only tried missing or wrong keys, which are refused before this check. Fix: the server's `DOMAIN` reaches the gateway as `PUBLIC_HOST`, which adds that one name (and its `https://` origin) to the list; protection stays on. Lesson: check one real call end to end, not only the refusals.
 
 ### `/health` endpoint and healthcheck
 - **Why:** "running" only means the process exists; "healthy" means it answers. Compose can make the gateway wait for `service_healthy`. The slim image has no curl, so the check uses Python's standard library instead of adding a tool just for a probe.

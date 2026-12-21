@@ -4,9 +4,12 @@ import string
 
 import httpx2
 import pytest
+from mcp.server.transport_security import TransportSecurityMiddleware
 from prometheus_client import REGISTRY
+from starlette.requests import Request
 
 from gateway.auth import ApiKey, RequireApiKey, hash_key, label, new_key
+from gateway.server import transport_security
 
 pytestmark = pytest.mark.anyio
 
@@ -91,3 +94,30 @@ async def test_a_stale_copy_of_the_keys_fails_closed():
     async with client(FakeDb(fresh=False)) as c:
         response = await c.post("/mcp", headers={"Authorization": f"Bearer {GOOD_KEY}"})
     assert response.status_code == 503
+
+
+# --- Host allow-list (DNS-rebinding protection) ---
+
+
+async def _status(host: str, origin: str | None = None) -> int:
+    headers = [(b"host", host.encode()), (b"content-type", b"application/json")]
+    if origin:
+        headers.append((b"origin", origin.encode()))
+    request = Request({"type": "http", "method": "POST", "path": "/mcp", "headers": headers})
+    refused = await TransportSecurityMiddleware(transport_security()).validate_request(request, is_post=True)
+    return refused.status_code if refused else 200
+
+
+async def test_the_public_name_is_accepted_only_when_set(monkeypatch):
+    monkeypatch.delenv("PUBLIC_HOST", raising=False)
+    assert await _status("localhost:8000") == 200
+    assert await _status("gateway.example.org") == 421
+    monkeypatch.setenv("PUBLIC_HOST", "gateway.example.org")
+    assert await _status("gateway.example.org") == 200
+    assert await _status("gateway.example.org", origin="https://gateway.example.org") == 200
+
+
+async def test_other_names_and_origins_are_still_refused(monkeypatch):
+    monkeypatch.setenv("PUBLIC_HOST", "gateway.example.org")
+    assert await _status("evil.example.com") == 421
+    assert await _status("gateway.example.org", origin="https://evil.example.com") == 403

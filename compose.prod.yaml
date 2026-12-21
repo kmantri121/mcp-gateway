@@ -3,7 +3,11 @@
 # DOMAIN (e.g. name.duckdns.org) goes in the server's .env.
 services:
   # Come back by themselves after a crash or a server reboot (the Mac setup doesn't).
-  gateway: { restart: unless-stopped }
+  gateway:
+    restart: unless-stopped
+    environment:
+      # Caddy forwards requests addressed to this name; without it the gateway answers 421.
+      PUBLIC_HOST: ${DOMAIN:?set DOMAIN in .env}
   notes: { restart: unless-stopped }
   filesystem: { restart: unless-stopped }
   postgres: { restart: unless-stopped }

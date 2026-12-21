@@ -285,16 +285,23 @@ server = Server(
 )
 
 
+def transport_security() -> TransportSecuritySettings:
+    """Same reason as the notes server: binding to 0.0.0.0 turns off the SDK's automatic
+    DNS-rebinding protection, so turn it back on with an allow-list. On the server, Caddy
+    forwards requests addressed to the public name, so PUBLIC_HOST adds that one name."""
+    hosts = ["localhost:*", "127.0.0.1:*"]
+    origins = ["http://localhost:*", "http://127.0.0.1:*"]
+    if public := os.environ.get("PUBLIC_HOST"):
+        hosts.append(public)
+        origins.append(f"https://{public}")
+    return TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
+
+
 if __name__ == "__main__":
     host = os.environ.get("HOST", "127.0.0.1")
     app = server.streamable_http_app(
         host=host,
-        # Same reason as the notes server: binding to 0.0.0.0 turns off the SDK's automatic
-        # DNS-rebinding protection, so turn it back on for local callers.
-        transport_security=TransportSecuritySettings(
-            allowed_hosts=["localhost:*", "127.0.0.1:*"],
-            allowed_origins=["http://localhost:*", "http://127.0.0.1:*"],
-        ),
+        transport_security=transport_security(),
         custom_starlette_routes=[Route("/health", health, methods=["GET"]),
                                  Route("/metrics", metrics.metrics_endpoint, methods=["GET"])],
     )
