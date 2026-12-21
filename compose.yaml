@@ -90,7 +90,7 @@ services:
     mem_limit: 256m
 
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     # Starts as the image's own postgres user (uid 70) instead of root, so it needs no
     # Linux capabilities. A new volume copies that user's ownership.
     user: "70:70"
