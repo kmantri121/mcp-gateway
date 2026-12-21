@@ -3,7 +3,7 @@
 # Build from the repo root, like the notes server:
 #   docker build -f servers/filesystem/Dockerfile .
 
-FROM node:24-slim
+FROM node:25-slim
 WORKDIR /app
 COPY servers/filesystem/package.json servers/filesystem/package-lock.json ./
 # npm ci installs exactly what package-lock.json lists and fails if it is out of date.
