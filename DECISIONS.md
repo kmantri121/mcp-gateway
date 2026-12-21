@@ -276,6 +276,7 @@ Short, true stories that show how you work. Each one is a problem found by readi
 11. **A data folder that moved.** PostgreSQL 18 keeps its data in `/var/lib/postgresql`, not `.../data` as in older versions and most tutorials. I inspected the image before writing the volume line, because the old path silently loses data on restart.
 12. **Store what was done, not the data.** Logging a `write_file` call's arguments would have copied every file into the audit log. Large values are stored as size plus hash instead, which proves what was written without keeping it.
 13. **Tests found what manual testing missed.** The first regression run caught ids being reused after a restart (when the highest note was deleted) and showed the gateway couldn't notice a stopped server until an agent hit it. Both fixed: a saved counter, and a 10-second ping.
+14. **The first real client found what my checks missed.** Connecting Claude Code to the live server got HTTP 421 on every call: the Host allow-list only knew `localhost`, and my live checks had only tried missing or wrong keys, which are refused earlier. After the fix, I asked Claude Code to add 100 notes in 10 seconds. The limiter let 63 through (a full bucket of 60 plus about 3 refilled in 3.5 s), then refused the rest, and a few slipped through later as the bucket refilled. Claude Code also reported "there is no delete tool": the tool exists, but the gateway leaves tools an agent may not use out of its list.
 
 ---
 

@@ -31,7 +31,7 @@ Phases run in order; each item gets its date when it's done.
 | 2. Access control | Settings in PostgreSQL, API keys, permissions, rate limits, audit log, idempotency keys | Done 14 Dec |
 | 2b. Any MCP server | Every page of tools and credentials for upstreams; resources, prompts, and questions mid-call after Phase 4 | Must-haves done 15 Dec |
 | 3. Testing and CI | Unit, integration, and concurrency tests; GitHub Actions | Done 15 Dec |
-| 4. Deploy and measure | EC2 with HTTPS, a k6 load test, the final README | In progress: live over HTTPS 18 Dec |
+| 4. Deploy and measure | EC2 with HTTPS, a k6 load test, the final README | In progress: live over HTTPS 18 Dec, Claude Code connected 21 Dec |
 | Later | Kafka audit service, Kubernetes, OAuth | Not started |
 
 ## Phase 1: Gateway core
@@ -107,7 +107,7 @@ Design questions: Why test the limiter under real concurrency instead of in sequ
 - [x] Monitoring: `/metrics` on the gateway, Prometheus and Grafana with a dashboard as code; Grafana at `/grafana/` on the server behind a Caddy password and its own login (20 Dec; live on the server the same day, Grafana about 320 MB)
 - [ ] A k6 load test measuring the gateway's added latency (p50 and p95 against calling an upstream directly) and the limiter's accuracy under load
 - [ ] README with the architecture diagram, key design decisions, a short threat model, measured numbers, and a demo video
-- [ ] A real MCP client connected to the deployed gateway
+- [x] A real MCP client connected to the deployed gateway: Claude Code, as agent `claude-code` with read-only tools plus `add_note` (21 Dec; first found the Host 421 bug)
 
 Design questions: How is the deployment secured? What dominates the gateway's latency? Do rate limits still hold with two gateway copies? (They should, because the counters live in Redis.)
 
