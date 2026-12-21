@@ -6,7 +6,7 @@ A gateway that sits between AI agents and the MCP servers they use, so every too
 
 ## Status
 
-Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstream MCP servers, and a regression suite guards all of it. Phase 2 (access control) is done too: settings in PostgreSQL, API keys, per-agent permissions, rate limits in Redis, a tamper-evident audit log, and idempotency keys. Phase 2b made it work with servers that page their tool lists or need a token. Phase 3 is done: every push runs all tests on GitHub Actions. Phase 4 has started: the gateway is live over HTTPS on one AWS server (only `/mcp` is public, and it needs a key), with a live Grafana dashboard behind two passwords, and Claude Code uses it as a real client. Next: a k6 load test. See the timeline in [PLAN.md](PLAN.md).
+Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstream MCP servers, and a regression suite guards all of it. Phase 2 (access control) is done too: settings in PostgreSQL, API keys, per-agent permissions, rate limits in Redis, a tamper-evident audit log, and idempotency keys. Phase 2b made it work with servers that page their tool lists or need a token. Phase 3 is done: every push runs all tests on GitHub Actions. Phase 4 has started: the gateway is live over HTTPS on one AWS server (only `/mcp` is public, and it needs a key), with a live Grafana dashboard behind two passwords, and Claude Code uses it as a real client. A k6 load test measured about 6.5 ms added per call. Next: the final README. See the timeline in [PLAN.md](PLAN.md).
 
 | Component | State |
 | --- | --- |
@@ -166,7 +166,19 @@ $K6 run -e GATEWAY_KEY=gw_... /scripts/limit.js     # limittest's key
 
 - **`gateway.js`, the gateway's cost:** the same `search_notes` call sent straight to the notes server and through the gateway, at 10, 50, and 100 calls a second for a minute each. The difference is what the gateway adds.
 - **`limit.js`, the limiter's accuracy:** 10 calls a second for a minute against a 60-a-minute limit. A full bucket (60) plus a minute of refill (60) should let about 120 through.
-- **Results:** pending the first run on the server.
+- **Results** (22 Dec, on the live `t4g.small`: 2 ARM CPUs, k6 on the same machine):
+
+| Calls/s | Path | p50 | p95 | p99 | Calls | Failed |
+|---|---|---|---|---|---|---|
+| 10 | direct | 2.2 ms | 2.9 ms | 4.7 ms | 601 | 0 |
+| 10 | gateway | 8.7 ms | 12.9 ms | 28.8 ms | 601 | 0 |
+| 50 | direct | 2.2 ms | 2.9 ms | 4.8 ms | 3,001 | 0 |
+| 50 | gateway | 8.5 ms | 12.8 ms | 56.5 ms | 3,001 | 0 |
+| 100 | direct | 2.1 ms | 3.0 ms | 352 ms | 5,948 | 0 |
+| 100 | gateway | 8.8 ms | 67.8 ms | 206 ms | 5,992 | 0 |
+
+  The gateway adds about **6.5 ms at p50**, flat from 10 to 100 calls a second, with no failures in about 18,000 calls. At 100 a second the small server itself strains (even direct calls had a 1.2 s worst case, and k6 couldn't send about 50 on time), so the p95 rise there is the machine, not only the gateway.
+- **Limiter under a flood:** 601 calls in a minute against 60 a minute: **119 allowed** (a full bucket of 60, plus 59 seconds of refill), 482 refused, 0 errors.
 
 ### Test with MCP Inspector
 

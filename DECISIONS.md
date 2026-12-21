@@ -843,6 +843,8 @@ Standard choices, approved together:
 - **Scripts in `loadtest/`, k6 pinned to 2.4.0;** results go in the README.
 - **Found in the trial:** inside Docker the gateway is addressed as `gateway:8000`, which wasn't on its Host allow-list, so every call got 421. `INTERNAL_HOST` (set in compose.yaml) adds that one name. It is safe because the name only resolves inside the Docker network; a DNS-rebinding page always arrives under the attacker's own domain.
 - **Option considered:** having k6 send `Host: localhost` (no gateway change, but the test would fake a header).
+- **Results (22 Dec):** the gateway adds about 6.5 ms at p50 (8.7 against 2.2 ms), flat from 10 to 100 calls a second, 0 failures in about 18,000 calls. At 100 a second p95 rose to 68 ms, but direct calls also had a 1.2 s worst case, so the 2-CPU server shared with k6 is the limit there. The limiter let 119 of 601 through against 60 a minute: 60 in the bucket plus 59 seconds of refill, exactly as designed.
+- **Interview line:** "The gateway costs about 6.5 ms per call: key check, permission, a Redis round trip for the limit, the audit row, and a second HTTP hop. Under a 10x flood the limiter was exact to the token."
 
 ---
 
