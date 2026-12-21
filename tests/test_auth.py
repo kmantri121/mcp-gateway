@@ -117,6 +117,13 @@ async def test_the_public_name_is_accepted_only_when_set(monkeypatch):
     assert await _status("gateway.example.org", origin="https://gateway.example.org") == 200
 
 
+async def test_the_docker_name_is_accepted_only_when_set(monkeypatch):
+    monkeypatch.delenv("INTERNAL_HOST", raising=False)
+    assert await _status("gateway:8000") == 421
+    monkeypatch.setenv("INTERNAL_HOST", "gateway:*")
+    assert await _status("gateway:8000") == 200
+
+
 async def test_other_names_and_origins_are_still_refused(monkeypatch):
     monkeypatch.setenv("PUBLIC_HOST", "gateway.example.org")
     assert await _status("evil.example.com") == 421

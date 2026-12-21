@@ -15,7 +15,7 @@ Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstrea
 | Filesystem MCP server (`servers/filesystem`) | Running in Docker behind Supergateway, limited to an `exports` volume, reachable only through the gateway |
 | PostgreSQL (`db/`) | Running in Docker; the gateway reads its upstream list from it and records upstreams going down and up |
 | Redis | Running in Docker, memory only; holds the rate-limit buckets |
-| Tests (`tests/`) | 198 fast tests and 49 full-system tests, all passing |
+| Tests (`tests/`) | 199 fast tests and 49 full-system tests, all passing |
 
 ## Requirements
 
@@ -148,6 +148,26 @@ open http://localhost:3000            # user admin; the "MCP Gateway" dashboard 
 - **On the server, Grafana is at `/grafana/` behind two locks:** a Caddy password (stored as a base64 bcrypt hash), then Grafana's own login. No sign-up, no anonymous viewers.
 - **Labels stay bounded:** a tool name an agent made up is counted as `unknown`, and there's no agent label (per-agent detail is in the audit log).
 
+### Load test (k6)
+
+Two k6 scripts in `loadtest/` run as a throwaway container inside the stack's Docker network, so no internet delay is mixed into the numbers and nothing is installed.
+
+```bash
+A="docker compose run --rm admin"
+$A create-agent loadtest --owner me
+$A limit loadtest 1000000/min && $A limit loadtest notes search_notes 1000000/min   # so the limiter stays out of the way
+$A create-key loadtest
+$A create-agent limittest --owner me && $A limit limittest notes search_notes 60/min && $A create-key limittest
+# wait 30 seconds for the gateway to load them, then:
+K6="docker run --rm --network mcp-gateway_default -v $PWD/loadtest:/scripts:ro grafana/k6:2.4.0"
+$K6 run -e GATEWAY_KEY=gw_... /scripts/gateway.js   # loadtest's key
+$K6 run -e GATEWAY_KEY=gw_... /scripts/limit.js     # limittest's key
+```
+
+- **`gateway.js`, the gateway's cost:** the same `search_notes` call sent straight to the notes server and through the gateway, at 10, 50, and 100 calls a second for a minute each. The difference is what the gateway adds.
+- **`limit.js`, the limiter's accuracy:** 10 calls a second for a minute against a 60-a-minute limit. A full bucket (60) plus a minute of refill (60) should let about 120 through.
+- **Results:** pending the first run on the server.
+
 ### Test with MCP Inspector
 
 ```bash
@@ -271,6 +291,7 @@ compose.prod.yaml                    The server's additions: Caddy on 443, resta
 compose.monitoring.yaml              Optional: Prometheus and Grafana
 deploy/monitoring/                   Prometheus config, Grafana data source and dashboard (as code)
 deploy/Caddyfile                     HTTPS and the one public path, /mcp
+loadtest/                            k6 scripts: the gateway's cost, and the limiter under a flood
 gateway/server.py                    The gateway's MCP endpoint: merged tool list, routing, /health
 gateway/upstreams.py                 Connections to upstreams: reconnects, retries, timeouts
 gateway/db.py                        PostgreSQL: settings copy, log-row queue, fail-closed limits

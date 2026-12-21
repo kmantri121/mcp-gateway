@@ -287,10 +287,13 @@ server = Server(
 
 def transport_security() -> TransportSecuritySettings:
     """Same reason as the notes server: binding to 0.0.0.0 turns off the SDK's automatic
-    DNS-rebinding protection, so turn it back on with an allow-list. On the server, Caddy
-    forwards requests addressed to the public name, so PUBLIC_HOST adds that one name."""
+    DNS-rebinding protection, so turn it back on with an allow-list. INTERNAL_HOST adds the
+    name other containers use (like "gateway:*"), which only resolves inside Docker. On the
+    server, Caddy forwards requests addressed to the public name, so PUBLIC_HOST adds that."""
     hosts = ["localhost:*", "127.0.0.1:*"]
     origins = ["http://localhost:*", "http://127.0.0.1:*"]
+    if internal := os.environ.get("INTERNAL_HOST"):
+        hosts.append(internal)
     if public := os.environ.get("PUBLIC_HOST"):
         hosts.append(public)
         origins.append(f"https://{public}")

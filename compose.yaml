@@ -53,6 +53,8 @@ services:
     # Its database login, in the standard variables asyncpg reads, so the password is
     # never written into a URL. Internal Compose network only, so no TLS.
     environment:
+      # Lets containers on this network (the k6 load test) call it as gateway:8000.
+      INTERNAL_HOST: "gateway:*"
       PGHOST: postgres
       PGDATABASE: gateway
       PGUSER: gateway

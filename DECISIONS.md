@@ -77,7 +77,7 @@ Your Mac
 - Only the gateway has a published port. The upstreams are reachable only over Compose's internal network.
 - All five containers (and the one-off `migrate` job): non-root, read-only filesystem, no Linux capabilities, `no-new-privileges`, memory caps (256 MB; PostgreSQL 384 MB; Redis 64 MB).
 - The gateway checks both upstreams every 10 seconds by asking for their tool list (a ping until 6 Dec; see section 13).
-- Regression tests: `uv run pytest` (198 fast tests, a few seconds) and `uv run pytest -m system` (49 full-system tests, about 11 minutes, on a throwaway copy of the stack).
+- Regression tests: `uv run pytest` (199 fast tests, a few seconds) and `uv run pytest -m system` (49 full-system tests, about 11 minutes, on a throwaway copy of the stack).
 - Measured: gateway about 60 MB of RAM, notes about 57 MB, filesystem about 78 MB with the gateway's session open. Images: gateway and notes 259 MB each, filesystem 429 MB.
 - PostgreSQL uses about 23 MB of its 384 MB cap; Redis about 27 MB of its 64 MB.
 - Every request needs an API key (`Authorization: Bearer gw_...`); keys are made with `docker compose run --rm admin`.
@@ -835,6 +835,14 @@ Standard choices, approved together:
 - **Found on first real use:** with a browser logged in, Grafana at a 192 MB cap sat at 400–680% CPU and pages timed out. Raising the cap to 512 MB brought it to 2% CPU and 0.05 s pages. The idle test had measured only 110 MB.
 - **Option considered:** keeping Grafana fully private behind a Session Manager tunnel (more secure, but needs AWS keys and tools on the Mac, and no phone access).
 - **Interview line:** "Grafana is the only public page besides /mcp, and it has two independent locks."
+
+### Load test: where and what (21 Dec)
+- **k6 runs on the server, inside its Docker network,** as a throwaway container. Over the internet, 30-80 ms of travel would hide a few milliseconds of gateway; on the 8 GB Mac, k6 and the stack would fight for the CPU (a trial there showed load averages over 100, from macOS's own background work).
+- **Same call both ways:** `search_notes` straight to the notes server, then through the gateway, at 10, 50 and 100 calls a second, a minute each. Short steps, because a t4g server only bursts to full CPU for a while.
+- **Agent `loadtest` has limits far above the test's rate,** so the limiter doesn't decide the timing; **agent `limittest` (60 a minute) is flooded at 10 times that** to check the limiter lets through what it should.
+- **Scripts in `loadtest/`, k6 pinned to 2.4.0;** results go in the README.
+- **Found in the trial:** inside Docker the gateway is addressed as `gateway:8000`, which wasn't on its Host allow-list, so every call got 421. `INTERNAL_HOST` (set in compose.yaml) adds that one name. It is safe because the name only resolves inside the Docker network; a DNS-rebinding page always arrives under the attacker's own domain.
+- **Option considered:** having k6 send `Host: localhost` (no gateway change, but the test would fake a header).
 
 ---
 
