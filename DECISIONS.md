@@ -31,7 +31,7 @@ Last updated: 18 Dec 2026 (live over HTTPS on one EC2 server).
 >
 > So I built a gateway that sits between agents and their MCP servers. Every tool call goes through five steps: API key, permission, rate limit, forward with a timeout, and an audit log.
 >
-> It's backend work, not an AI wrapper. The gateway never calls a model. The hard parts are concurrency, authorization, and latency, and I can show numbers for them.
+> The hard parts are concurrency, authorization, and latency, and I measured them: it adds about 6.5 ms per call on a 2-CPU server, and under a 10x flood the rate limiter let through exactly what it should.
 
 **What it sits in front of (about 15 seconds):**
 

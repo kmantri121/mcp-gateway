@@ -2,20 +2,66 @@
 
 [![CI](https://github.com/kmantri121/mcp-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/kmantri121/mcp-gateway/actions/workflows/ci.yml)
 
-A gateway that sits between AI agents and the MCP servers they use, so every tool call is authenticated, permission-checked, rate-limited, and logged. See [PLAN.md](PLAN.md) for the full plan and [DECISIONS.md](DECISIONS.md) for every design decision and why it was made.
+**One control point for AI agents' tool calls.** Agents connect to the gateway instead of to each MCP server. Every tool call is authenticated, checked against that agent's permissions, rate-limited, forwarded with a timeout, and written to a tamper-evident audit log.
+
+**Live:** `https://kmantri-mcp.duckdns.org/mcp` (needs an API key), with a Grafana dashboard at `/grafana/` behind two passwords.
+
+## How a call flows
+
+```mermaid
+flowchart LR
+    A[AI agent<br/>e.g. Claude Code] -->|HTTPS + API key| C[Caddy]
+    C --> G
+    subgraph G[Gateway]
+        direction LR
+        K[1. API key] --> P[2. Permission] --> R[3. Rate limit] --> F[4. Forward<br/>with timeout] --> L[5. Audit log]
+    end
+    F --> N[Notes MCP server]
+    F --> FS[Filesystem MCP server]
+    G -.->|keys, rules, audit rows| DB[(PostgreSQL)]
+    G -.->|token buckets| RD[(Redis)]
+    PR[Prometheus + Grafana] -.->|/metrics every 5 s| G
+```
+
+## Results
+
+- **About 6.5 ms added per call** at p50 (8.7 ms through the gateway, 2.2 ms direct), flat from 10 to 100 calls a second, 0 failures in about 18,000 calls. Measured with k6 on the live server ([details](#load-test-k6)).
+- **An exact limiter under a 10x flood:** 119 of 601 calls allowed against 60 a minute, which is a full bucket of 60 plus 59 seconds of refill.
+- **199 fast tests and 49 full-system tests** run on every push (GitHub Actions); the image is published for amd64 and arm64.
+- **Used by a real client:** Claude Code calls the live gateway as its own agent, with read-only tools plus one write.
+
+## What it does
+
+- **API keys:** stored only as SHA-256 hashes, shown once, revocable by label.
+- **Permissions per agent:** read-only tools are allowed by default, writes need a rule, destructive tools need explicit approval, even if a server mislabels its own tools. Tools an agent can't use are left out of its tool list.
+- **Rate limits:** token buckets in Redis, per agent and per tool, taken in one Lua script so simultaneous calls can't both get the last token. If Redis is slow (over 0.1 s), calls go ahead, so the limiter's outage isn't the gateway's.
+- **Audit log:** every call, hash-chained, with secrets blanked; the gateway's database login can only append.
+- **Idempotency keys:** a retried write returns the first result instead of running twice.
+- **Any MCP server:** one merged tool list (`notes__search_notes`), paged tool lists, and upstream tokens that agents never see.
+- **Monitoring:** calls, latency, refusals, and upstream health in Prometheus and Grafana, dashboard kept as code.
+
+**Built with:** Python 3.12, the MCP Python SDK, PostgreSQL 18, Redis, Docker Compose, Caddy, AWS EC2 (ARM), GitHub Actions, Prometheus, Grafana, k6.
+
+## Threat model
+
+**Assumed hostile:** anyone on the internet, any agent (a key holder may misbehave or be compromised), and what upstream servers say about their own tools.
+
+- **Only one way in:** port 443 is the only open port, Caddy forwards only `/mcp`, and every request needs a key. The upstream servers, PostgreSQL, and Redis have no published ports.
+- **A stolen database can't log in:** keys are stored as SHA-256 hashes.
+- **A misbehaving agent is contained:** it gets only the tools its rules allow (writes are off by default), its calls are rate-limited, and each one is in the audit log.
+- **A lying server is contained:** a tool's read-only label can only open the safe default; a deny rule always wins.
+- **Upstream tokens stay server-side:** the gateway adds them to its own requests; agents never see them.
+- **Tampering shows:** the audit log is hash-chained, and the gateway's database login can only append to it.
+- **Browser attacks:** a Host allow-list blocks DNS rebinding.
+- **Containers:** non-root, read-only filesystems, no Linux capabilities, memory caps.
+
+**Not covered:** a stolen key works until it is revoked (there is no expiry yet); the limiter fails open if Redis is unreachable; tool results are passed through unchanged, so prompt injection inside a note or file reaches the agent; and one server is a single point of failure.
+
+Every design decision, with its trade-offs, is in [DECISIONS.md](DECISIONS.md); the timeline is in [PLAN.md](PLAN.md).
 
 ## Status
 
-Phase 1 (gateway core) is done: the gateway routes agents' calls to both upstream MCP servers, and a regression suite guards all of it. Phase 2 (access control) is done too: settings in PostgreSQL, API keys, per-agent permissions, rate limits in Redis, a tamper-evident audit log, and idempotency keys. Phase 2b made it work with servers that page their tool lists or need a token. Phase 3 is done: every push runs all tests on GitHub Actions. Phase 4 has started: the gateway is live over HTTPS on one AWS server (only `/mcp` is public, and it needs a key), with a live Grafana dashboard behind two passwords, and Claude Code uses it as a real client. A k6 load test measured about 6.5 ms added per call. Next: the final README. See the timeline in [PLAN.md](PLAN.md).
-
-| Component | State |
-| --- | --- |
-| Gateway (`gateway/`) | Running in Docker: API key on every request, per-agent permissions, per-agent rate limits, one merged tool list, routing by prefix, reconnects to upstreams, reads its upstream list from PostgreSQL |
-| Notes MCP server (`servers/notes`) | Running in Docker, notes saved to a volume, reachable only through the gateway |
-| Filesystem MCP server (`servers/filesystem`) | Running in Docker behind Supergateway, limited to an `exports` volume, reachable only through the gateway |
-| PostgreSQL (`db/`) | Running in Docker; the gateway reads its upstream list from it and records upstreams going down and up |
-| Redis | Running in Docker, memory only; holds the rate-limit buckets |
-| Tests (`tests/`) | 199 fast tests and 49 full-system tests, all passing |
+Phases 1 to 4 are done: gateway core, access control, any-server support, CI, and the deploy with monitoring and a load test (a demo video is optional and not made yet). Next: MCP resources and prompts, and questions from a server mid-call. See [PLAN.md](PLAN.md).
 
 ## Requirements
 
