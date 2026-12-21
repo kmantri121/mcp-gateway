@@ -1,0 +1,18 @@
+# Weekly pull requests for newer versions. CI tests each one before it can be merged.
+version: 2
+updates:
+  - package-ecosystem: github-actions   # updates the pinned SHAs in ci.yml
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: uv               # Python packages in uv.lock
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: npm              # the Filesystem server and Supergateway
+    directory: /servers/filesystem
+    schedule: { interval: weekly }
+  - package-ecosystem: docker           # base images in the Dockerfiles
+    directories: [/gateway, /servers/notes, /servers/filesystem]
+    schedule: { interval: weekly }
+  - package-ecosystem: docker-compose   # PostgreSQL, Redis, dbmate, Caddy, Prometheus, Grafana
+    directory: /
+    schedule: { interval: weekly }

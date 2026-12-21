@@ -277,7 +277,7 @@ async def health(request: Request) -> JSONResponse:
 
 server = Server(
     "mcp-gateway",
-    version="0.1.0",
+    version="1.0.0",
     instructions="Tools from several MCP servers. Each tool name starts with its server's name, e.g. notes__search_notes.",
     lifespan=lifespan,
     on_list_tools=list_tools,

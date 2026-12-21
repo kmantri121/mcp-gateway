@@ -1,0 +1,28 @@
+name: Bug report
+description: Something in the gateway doesn't work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Found a security problem? Please don't open an issue; see SECURITY.md."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Commands or MCP calls, with keys and tokens removed.
+    validations: { required: true }
+  - type: textarea
+    id: logs
+    attributes:
+      label: Gateway logs
+      description: "docker compose logs gateway --since 10m (remove anything private)"
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit

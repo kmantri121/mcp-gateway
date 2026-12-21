@@ -1,0 +1,14 @@
+name: Feature request
+description: Something the gateway should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do with your agents or MCP servers?
+    validations: { required: true }
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you'd like the gateway to do

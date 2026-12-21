@@ -1,0 +1,7 @@
+call with no key                   HTTP 401, refused
+list tools                         12 tools: notes__add_note, notes__search_notes
+  delete_note in the list?         no, this agent may not use it
+notes__add_note                    allowed: saved as note 14
+notes__search_notes                allowed: found 3
+notes__delete_note (sent anyway)   refused: Unknown tool: notes__delete_note
+70 more searches, back to back     59 allowed, 11 rate-limited

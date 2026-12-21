@@ -6,6 +6,10 @@
 
 **Live:** `https://kmantri-mcp.duckdns.org/mcp` (needs an API key), with a Grafana dashboard at `/grafana/` behind two passwords.
 
+![Demo: an agent's calls through the gateway](docs/demo/demo.svg)
+
+*Real output of [`docs/demo/demo.py`](docs/demo/demo.py): no key is refused, a write the agent may use goes through, a tool it may not use is treated as unknown, and back-to-back calls hit the rate limit.*
+
 ## How a call flows
 
 ```mermaid
@@ -350,6 +354,7 @@ compose.monitoring.yaml              Optional: Prometheus and Grafana
 deploy/monitoring/                   Prometheus config, Grafana data source and dashboard (as code)
 deploy/Caddyfile                     HTTPS and the one public path, /mcp
 loadtest/                            k6 scripts: the gateway's cost, and the limiter under a flood
+docs/demo/                           The README demo: the script, its real output, and the animated SVG built from it
 gateway/server.py                    The gateway's MCP endpoint: merged tool list, routing, /health
 gateway/upstreams.py                 Connections to upstreams: reconnects, retries, timeouts
 gateway/db.py                        PostgreSQL: settings copy, log-row queue, fail-closed limits
@@ -373,6 +378,10 @@ pyproject.toml, uv.lock              One locked set of Python dependencies for t
 PLAN.md                              The plan: phases, timeline, and progress
 DECISIONS.md                         Every design decision, its trade-offs, and interview notes
 ```
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) to run the tests and send a change, and [SECURITY.md](SECURITY.md) to report a vulnerability privately. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
