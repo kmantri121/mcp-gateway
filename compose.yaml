@@ -154,7 +154,7 @@ services:
 
   # Runs any migrations in db/migrations that haven't run yet, writes db/schema.sql, then exits.
   migrate:
-    image: amacneil/dbmate:2.37
+    image: amacneil/dbmate:2.39
     command: ["--wait", "up"]
     environment:
       # Internal Compose network only, so no TLS between containers.
