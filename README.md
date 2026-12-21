@@ -4,13 +4,15 @@
 
 **One control point for AI agents' tool calls.** Agents connect to the gateway instead of to each MCP server. Every tool call is authenticated, checked against that agent's permissions, rate-limited, forwarded with a timeout, and written to a tamper-evident audit log.
 
+![How the gateway works: an allowed call, a denied call, and a rate-limited call](docs/demo/flow.svg)
+
 **Live:** `https://kmantri-mcp.duckdns.org/mcp` (needs an API key), with a Grafana dashboard at `/grafana/` behind two passwords.
 
 ![Demo: an agent's calls through the gateway](docs/demo/demo.svg)
 
 *Real output of [`docs/demo/demo.py`](docs/demo/demo.py): no key is refused, a write the agent may use goes through, a tool it may not use is treated as unknown, and back-to-back calls hit the rate limit.*
 
-## How a call flows
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -354,7 +356,7 @@ compose.monitoring.yaml              Optional: Prometheus and Grafana
 deploy/monitoring/                   Prometheus config, Grafana data source and dashboard (as code)
 deploy/Caddyfile                     HTTPS and the one public path, /mcp
 loadtest/                            k6 scripts: the gateway's cost, and the limiter under a flood
-docs/demo/                           The README demo: the script, its real output, and the animated SVG built from it
+docs/demo/                           The README animations: flow.svg (how a call goes through), and the demo script, its real output, and the SVG built from it
 gateway/server.py                    The gateway's MCP endpoint: merged tool list, routing, /health
 gateway/upstreams.py                 Connections to upstreams: reconnects, retries, timeouts
 gateway/db.py                        PostgreSQL: settings copy, log-row queue, fail-closed limits
