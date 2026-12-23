@@ -151,6 +151,11 @@ Cut in this order: the demo video, then the hash chain (keep a plain audit log),
 - The Mac builds ARM images and many EC2 instances are x86, so CI builds both architectures (or deploy to an ARM Graviton instance).
 - For Kafka and Kubernetes later, run one at a time, use a single-node Kafka (or Redpanda) and a single-node kind cluster, and stop other containers first.
 
+## Later: faster revocation
+
+- [ ] A Redis pub/sub "refresh now" signal after each admin change, so a revoked key or permission stops working within about a second. The 30-second poll stays as the backup (see "Refresh signal" in DECISIONS.md)
+- [ ] A test that a missed signal is still picked up by the next poll
+
 ## Later: Kafka, microservices, and Kubernetes
 
 ### Step 1: separate audit service fed by Kafka

@@ -582,8 +582,8 @@ Decided one question at a time. The database connection was built 27 Oct (`gatew
 - **Against the in-memory copy,** refreshed every 30 seconds with the upstream list, in one read-only transaction at REPEATABLE READ so both come from the same moment. Only working keys are loaded: not revoked, and their agent not disabled.
 - **The copy holds hashes, never keys,** so a memory dump doesn't reveal a working key. Lookup is by hash in a dictionary, so response time can't reveal how much of a guess was right.
 - **Cost:** a revoked key keeps working for up to 30 seconds. If the copy is more than 5 minutes old, every request gets 503 (fail closed).
-- **Redis later:** not to store keys (a network trip per request, and a new single point of failure) but as a "refresh now" signal (pub/sub), so every gateway copy drops a revoked key within about a second. Redis arrives with rate limits.
-- **Interview line:** "Keys are checked against an in-memory table of SHA-256 hashes, refreshed every 30 seconds, so authentication never waits on the database. A revoked key works for up to 30 seconds; Redis pub/sub will make that about a second."
+- **Planned, not built:** a Redis "refresh now" signal, so every gateway copy drops a revoked key within about a second. See "Refresh signal" below. Redis would carry the signal, never the keys: checking keys there would add a network trip per request and a new single point of failure.
+- **Interview line:** "Keys are checked against an in-memory table of SHA-256 hashes, refreshed every 30 seconds, so authentication never waits on the database. A revoked key works for up to 30 seconds; my planned fix is a Redis pub/sub signal, with the poll kept as a backup."
 
 ### API keys: how they're created
 - **A small admin command,** `docker compose run --rm admin ...` (`gateway/admin.py`): `create-agent`, `create-key`, `revoke-key`, `list-keys`. A Compose service on the gateway's image that only runs when called (`profiles: [tools]`).
@@ -597,8 +597,17 @@ Decided one question at a time. The database connection was built 27 Oct (`gatew
 ### Permissions: where the rules are kept
 - **In the same in-memory copy** as the keys and upstreams, read in the same 30-second transaction, so all three come from the same moment. That takes REPEATABLE READ: at PostgreSQL's default, READ COMMITTED, each query sees its own moment, so an admin change landing between two queries could be half-loaded until the next refresh. The first version missed this; fixed on 11 Dec. Every call checks locally: no network trip, and it keeps working through a short database outage.
 - **Not Redis,** although PLAN.md first said so. A Redis cache would add a network hop to every call and a second thing that can fail, for no gain at this size. PLAN's "if behind schedule" list already allowed dropping it.
-- **Cost:** a rule change takes up to 30 seconds, like revoking a key. The planned Redis "refresh now" signal fixes both at once.
-- **Interview line:** "Permissions are checked against an in-memory copy of the rules, refreshed every 30 seconds with the rest of the settings. No network hop per call, and it rides out short database outages. The cost is up to 30 seconds before a change applies; a Redis pub/sub signal can make that near-instant."
+- **Cost:** a rule change takes up to 30 seconds, like revoking a key. The planned refresh signal (below, not built yet) would fix both at once.
+- **Interview line:** "Permissions are checked against an in-memory copy of the rules, refreshed every 30 seconds with the rest of the settings. No network hop per call, and it rides out short database outages. The cost is up to 30 seconds before a change applies; my planned fix is a Redis pub/sub signal, with the poll kept as a backup."
+
+### Refresh signal: making a revoke near-instant (planned, not built)
+- **Today:** each gateway polls PostgreSQL every 30 seconds, so staleness is bounded: a change applies within 30 seconds while the database is up. During an outage the last good copy is trusted for up to 5 minutes.
+- **Why it matters:** a grant arriving late is only a delay. A revoke arriving late is a security gap, because a leaked key or a removed permission keeps working until the next poll.
+- **Plan:** after an admin change commits, publish "refresh now" on a Redis channel. Every gateway subscribes and rereads its settings from PostgreSQL at once. The message carries no settings, so PostgreSQL stays the only source of truth.
+- **The 30-second poll stays as the backup:** Redis pub/sub doesn't store messages, so a gateway that is disconnected at that moment misses the signal. The worst case is then the same as today.
+- **Alternative, PostgreSQL `LISTEN`/`NOTIFY`:** needs no Redis, and the notification is sent only if the admin's transaction commits. But each gateway must hold one connection open just to listen, and a disconnected gateway misses notifications here too, so the poll would still be needed.
+- **Why Redis first:** it already runs for the rate limits, and the signal doesn't use up a PostgreSQL connection per gateway.
+- **Interview line:** "Each gateway polls Postgres every 30 seconds, which is fine for a grant but weak for a revoke. My planned fix is a Redis pub/sub signal that triggers an immediate refresh, with the poll kept as a backup because pub/sub can lose messages."
 
 ### Permissions: the order of the check
 - **1. A deny rule** for this tool, or for every tool on its upstream: denied. Deny beats allow, whichever is more specific.
